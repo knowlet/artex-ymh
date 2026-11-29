@@ -249,15 +249,7 @@ func selectForClaim(ctx context.Context, tx *sql.Tx, query string, args ...any) 
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return collectRows(rows, nil, scanValue[int64])
 }
 
 func loadDeliveriesTx(ctx context.Context, tx *sql.Tx, ids []int64) ([]*NotificationDelivery, error) {
@@ -267,15 +259,7 @@ func loadDeliveriesTx(ctx context.Context, tx *sql.Tx, ids []int64) ([]*Notifica
 		return nil, err
 	}
 	defer rows.Close()
-	out := []*NotificationDelivery{}
-	for rows.Next() {
-		dl, err := scanNotificationDelivery(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, dl)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []*NotificationDelivery{}, scanNotificationDelivery)
 }
 
 // MarkDeliveriesSent 把一批投递标记为已送达。

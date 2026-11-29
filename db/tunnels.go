@@ -155,15 +155,7 @@ func (s *TunnelStore) list(ctx context.Context, where string, args ...any) ([]*T
 		return nil, err
 	}
 	defer rows.Close()
-	out := []*TunnelRecord{}
-	for rows.Next() {
-		r, err := scanTunnel(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []*TunnelRecord{}, scanTunnel)
 }
 
 // Delete 删除台账行（部署失败逐层回滚的最后一步）。

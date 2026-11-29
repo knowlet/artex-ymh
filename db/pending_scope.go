@@ -68,15 +68,7 @@ func (s *AssetStore) ListPendingScope(taskID int64, includeDecided bool) ([]Pend
 		return nil, err
 	}
 	defer rows.Close()
-	out := []PendingScope{}
-	for rows.Next() {
-		p, err := scanPendingScope(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []PendingScope{}, scanPendingScope)
 }
 
 // GetPendingScope 单条读取;不存在返回 sql.ErrNoRows。

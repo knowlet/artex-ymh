@@ -35,15 +35,7 @@ func (s *AssetStore) ListTaskInterceptRules(taskID int64) ([]AssetInterceptRule,
 		return nil, err
 	}
 	defer rows.Close()
-	var out []AssetInterceptRule
-	for rows.Next() {
-		r, err := scanTaskInterceptRule(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanTaskInterceptRule)
 }
 
 // TaskInterceptRulesSplit loads a task's rules and splits them into block and

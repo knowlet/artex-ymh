@@ -524,15 +524,7 @@ func (d *DB) ListAgents() ([]*Agent, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*Agent
-	for rows.Next() {
-		a, err := scanAgent(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanAgent)
 }
 
 func (d *DB) GetAgentByKey(key string) (*Agent, error) {
@@ -895,15 +887,7 @@ func (d *DB) MCPToolNames(serverID int64) ([]string, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
-			return nil, err
-		}
-		out = append(out, n)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanValue[string])
 }
 
 // MCPTool is one cached tool of an MCP server (name + description).
@@ -998,15 +982,7 @@ func (d *DB) AgentSkillNamesInLibrary(agentID int64, libraryID string) ([]string
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		out = append(out, name)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanValue[string])
 }
 
 // SkillAgents returns the agent IDs that can see a skill.
@@ -1020,15 +996,7 @@ func (d *DB) SkillAgentsInLibrary(skillName, libraryID string) ([]int64, error) 
 		return nil, err
 	}
 	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanValue[int64])
 }
 
 // SetAgentSkillVisibility replaces all skill visibility for an agent.
@@ -1113,15 +1081,7 @@ func (d *DB) AgentVisible(agentID int64, kind string) ([]int64, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanValue[int64])
 }
 
 // ResourceAgents returns the agent ids that can see a resource.
@@ -1131,15 +1091,7 @@ func (d *DB) ResourceAgents(kind string, resourceID int64) ([]int64, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanValue[int64])
 }
 
 // SetAgentVisibilityKind replaces the full set of visible resources of a kind for
