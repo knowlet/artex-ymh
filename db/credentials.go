@@ -177,15 +177,7 @@ func (s *CredentialStore) ListByTask(ctx context.Context, taskID int64) ([]*Cred
 		return nil, err
 	}
 	defer rows.Close()
-	out := []*CredentialRecord{}
-	for rows.Next() {
-		r, err := s.scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []*CredentialRecord{}, s.scan)
 }
 
 // ListAll 取全部凭据(按 id 升序,含解密 secret)——内网作战页跨任务视图用。
@@ -197,15 +189,7 @@ func (s *CredentialStore) ListAll(ctx context.Context) ([]*CredentialRecord, err
 		return nil, err
 	}
 	defer rows.Close()
-	out := []*CredentialRecord{}
-	for rows.Next() {
-		r, err := s.scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []*CredentialRecord{}, s.scan)
 }
 
 // SetVerified 标记凭据是否已实测可登录(复用打分的 verified 加分依赖它)。

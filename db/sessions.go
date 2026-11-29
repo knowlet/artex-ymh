@@ -192,15 +192,7 @@ func (s *SessionStore) List(ctx context.Context, status string) ([]*SessionRecor
 		return nil, err
 	}
 	defer rows.Close()
-	out := []*SessionRecord{}
-	for rows.Next() {
-		r, err := s.scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []*SessionRecord{}, s.scan)
 }
 
 // UpdateStatus 更新 alive/dead 状态。

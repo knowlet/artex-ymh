@@ -98,15 +98,7 @@ ORDER BY enabled DESC, id`)
 		return nil, err
 	}
 	defer rows.Close()
-	out := []*NotificationChannel{}
-	for rows.Next() {
-		c, err := scanNotificationChannel(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []*NotificationChannel{}, scanNotificationChannel)
 }
 
 // NotificationChannelByID 取单个渠道。

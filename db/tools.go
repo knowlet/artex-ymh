@@ -126,15 +126,7 @@ func (d *DB) ListTools() ([]*Tool, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*Tool
-	for rows.Next() {
-		t, err := scanTool(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanTool)
 }
 
 // GetTool fetches one tool row (nil if absent).
@@ -204,15 +196,7 @@ func (d *DB) ListCustomTools() ([]*Tool, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*Tool
-	for rows.Next() {
-		t, err := scanTool(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanTool)
 }
 
 // UpdateTool saves the page-editable fields. key is never changed (it is welded to

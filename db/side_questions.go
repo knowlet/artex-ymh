@@ -126,15 +126,7 @@ func (d *DB) SideHistory(ctx context.Context, key string, before int64, limit in
 		return nil, err
 	}
 	defer rows.Close()
-	out := []sidequestion.Exchange{}
-	for rows.Next() {
-		e, err := scanSide(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []sidequestion.Exchange{}, scanSide)
 }
 
 func (d *DB) SideReplay(ctx context.Context, key string) ([]sidequestion.Exchange, error) {
@@ -143,18 +135,11 @@ func (d *DB) SideReplay(ctx context.Context, key string) ([]sidequestion.Exchang
 		return nil, err
 	}
 	defer rows.Close()
-	out := []sidequestion.Exchange{}
-	for rows.Next() {
-		e, err := scanSide(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
+	out, err := collectRows(rows, []sidequestion.Exchange{}, scanSide)
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
-	return out, rows.Err()
+	return out, err
 }
 
 func (d *DB) StartSideRequest(ctx context.Context, s sidequestion.Snapshot, clientID, question string) (*sidequestion.Exchange, bool, error) {
@@ -254,15 +239,7 @@ AND status='completed' AND ordinal>$3 AND ordinal<$4 ORDER BY ordinal LIMIT 20`,
 		return nil, err
 	}
 	defer rows.Close()
-	var out []sidequestion.Exchange
-	for rows.Next() {
-		item, err := scanSide(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanSide)
 }
 
 func (d *DB) SaveSideMemory(ctx context.Context, e sidequestion.Exchange, memory sidequestion.Memory) error {

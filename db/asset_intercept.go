@@ -35,15 +35,7 @@ func (d *DB) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []AssetInterceptRule
-	for rows.Next() {
-		r, err := scanAssetInterceptRule(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return collectRows(rows, nil, scanAssetInterceptRule)
 }
 
 // CreateAssetInterceptRule inserts a new user rule (builtin is always false here).
