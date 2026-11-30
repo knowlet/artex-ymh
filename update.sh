@@ -30,6 +30,10 @@ update_docker(){
   # lock across the whole build-and-deploy sequence so another checkout cannot
   # finish a build last and start this checkout's container from that image.
   acquire_update_lock
+  # Deploy the tag this invocation builds. The lock reaper can drop a dead
+  # shell while that shell's compose build is still running; the surviving
+  # build then only retags its own reference.
+  pin_artex_image
 
   command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 \
     || die "未检测到 docker / docker compose，请先用 ./install.sh 安装部署"

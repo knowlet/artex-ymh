@@ -43,9 +43,34 @@ class DockerUpdateTests(unittest.TestCase):
             "args = sys.argv[1:]\n"
             "\n"
             "def net_root():\n"
-            "    root = Path(os.environ['TEST_NET_LOCKS'])\n"
+            "    daemon = os.environ.get('TEST_DOCKER_ID', 'testdaemon')\n"
+            "    root = Path(os.environ['TEST_NET_LOCKS']) / daemon\n"
             "    root.mkdir(parents=True, exist_ok=True)\n"
             "    return root\n"
+            "\n"
+            "def note_stderr(kind):\n"
+            "    path = os.environ.get('TEST_ERR_LOG', '')\n"
+            "    if not path:\n"
+            "        return\n"
+            "    try:\n"
+            "        target = os.readlink('/proc/self/fd/2')\n"
+            "        mode = oct(os.stat(os.path.dirname(target)).st_mode & 0o777)\n"
+            "    except OSError:\n"
+            "        target = ''\n"
+            "        mode = ''\n"
+            "    with open(path, 'a') as log:\n"
+            "        log.write(kind + '\\t' + target + '\\t' + mode + '\\n')\n"
+            "\n"
+            "def artex_image():\n"
+            "    sep = os.environ.get('COMPOSE_PATH_SEPARATOR') or ':'\n"
+            "    for path in os.environ.get('COMPOSE_FILE', '').split(sep):\n"
+            "        if not path or not os.path.isfile(path):\n"
+            "            continue\n"
+            "        for line in open(path):\n"
+            "            text = line.strip()\n"
+            "            if text.startswith('image:') and 'artex-ymh:build-' in text:\n"
+            "                return text.split(':', 1)[1].strip()\n"
+            "    return 'artex-ymh:local'\n"
             "\n"
             "def read_labels(name):\n"
             "    path = net_root() / name / 'labels'\n"
@@ -146,6 +171,8 @@ class DockerUpdateTests(unittest.TestCase):
             "    cached = os.environ.get('TEST_CACHED_IMAGES', '')\n"
             "    if cached and image not in cached.split(','):\n"
             "        sys.exit(1)\n"
+            "    if '--format' in args and '.Id' in args[args.index('--format') + 1]:\n"
+            "        sys.stdout.write('sha256:testedpostgres\\n')\n"
             "    sys.exit(0)\n"
             "if args[:1] == ['pull']:\n"
             "    image = args[-1]\n"
@@ -171,10 +198,12 @@ class DockerUpdateTests(unittest.TestCase):
             "        i += 1\n"
             "    return name, labels\n"
             "if args[:1] == ['create']:\n"
+            "    note_stderr('create')\n"
             "    name, labels = lock_args(args)\n"
             "    create_lock(name, labels, 'container', running=False)\n"
             "    sys.exit(0)\n"
             "if args[:1] == ['start']:\n"
+            "    note_stderr('start')\n"
             "    target = find_lock(args[-1])\n"
             "    if target is None:\n"
             "        sys.stderr.write('No such container: %s\\n' % args[-1])\n"
@@ -211,6 +240,18 @@ class DockerUpdateTests(unittest.TestCase):
             "if args[:1] == ['rm']:\n"
             "    remove_lock(args[-1])\n"
             "\n"
+            "if os.environ.get('TEST_COMPOSE_LOG') and args[:1] == ['compose']:\n"
+            "    sep = os.environ.get('COMPOSE_PATH_SEPARATOR') or ':'\n"
+            "    pieces = []\n"
+            "    for path in os.environ.get('COMPOSE_FILE', '').split(sep):\n"
+            "        if path and os.path.isfile(path):\n"
+            "            pieces.append(open(path).read())\n"
+            "    with open(os.environ['TEST_COMPOSE_LOG'], 'a') as log:\n"
+            "        log.write('---\\n' + '\\n'.join(pieces) + '\\n')\n"
+            "if os.environ.get('TEST_BUILD_TAG_LOG') and args[:1] == ['compose'] and ('build' in args or 'artex' in args):\n"
+            "    phase = 'build' if 'build' in args else 'up'\n"
+            "    with open(os.environ['TEST_BUILD_TAG_LOG'], 'a') as log:\n"
+            "        log.write(phase + ' ' + artex_image() + '\\n')\n"
             "with open(os.environ['TEST_CALLS'], 'a') as log:\n"
             "    log.write(json.dumps(args) + '\\n')\n"
             "if args == ['info', '--format', '{{.ID}}']:\n"
@@ -348,8 +389,9 @@ class DockerUpdateTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(
             calls,
-            [["compose", "version"], ["info", "--format", "{{.ID}}"], ["preflight"]],
+            [["compose", "version"], ["info", "--format", "{{.ID}}"], ["compose", "build"], ["preflight"]],
         )
+        self.assertFalse(any(call[:2] == ["compose", "up"] for call in calls))
         self.assertNotIn("启动完成", result.stdout)
         self.assert_configuration_unchanged()
 
@@ -361,10 +403,10 @@ class DockerUpdateTests(unittest.TestCase):
             [
                 ["compose", "version"],
                 ["info", "--format", "{{.ID}}"],
-                ["preflight"],
                 ["compose", "build"],
-                ["compose", "up", "-d", "--no-deps", "--wait", "--wait-timeout", "120", "postgres"],
-                ["compose", "up", "-d", "--no-build"],
+                ["preflight"],
+                ["compose", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "120", "postgres"],
+                ["compose", "up", "-d", "--no-build", "--pull", "never"],
             ],
         )
         self.assert_configuration_unchanged()
@@ -415,9 +457,13 @@ class DockerUpdateTests(unittest.TestCase):
         ).strip()
 
     def network_name(self, env):
-        return "artexymh" + env.get("TEST_DOCKER_ID", "testdaemon")
+        return "artex-ymh-update-lock"
 
-    def plant_network(self, name, labels):
+    def lock_store(self, env=None):
+        env = env or self.env
+        return self.net_locks / env.get("TEST_DOCKER_ID", "testdaemon")
+
+    def plant_network(self, name, labels, env=None):
         labels = dict(labels)
         labels.setdefault("artex.lock/host", Path("/etc/machine-id").read_text().strip())
         labels.setdefault("artex.lock/pidns", os.readlink("/proc/self/ns/pid"))
@@ -425,7 +471,7 @@ class DockerUpdateTests(unittest.TestCase):
         labels.setdefault("kind", "container")
         labels.setdefault("running", True)
         labels.setdefault("id", "id-" + name)
-        path = self.net_locks / name
+        path = self.lock_store(env) / name
         path.mkdir(parents=True, exist_ok=True)
         (path / "labels").write_text(json.dumps(labels))
         return path
@@ -569,6 +615,7 @@ class DockerUpdateTests(unittest.TestCase):
             "readlink",
             "hostname",
             "python3",
+            "mktemp",
             "mkdir",
             "cat",
             "rm",
@@ -613,16 +660,16 @@ class DockerUpdateTests(unittest.TestCase):
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         proc.stdin.write("1\n")
         proc.stdin.flush()
-        mark = self.net_locks / ".swapped-lock"
+        mark = self.lock_store(env) / ".swapped-lock"
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline and not mark.exists():
             time.sleep(0.05)
         calls = self.log.read_text() if self.log.exists() else ""
         self.assertTrue(mark.exists(), "stale owner was never read")
         self.assertNotIn('"build"', calls, "took a live lock away from its owner")
-        labels = json.loads((self.net_locks / net / "labels").read_text())
+        labels = json.loads((self.lock_store(env) / net / "labels").read_text())
         self.assertEqual(labels["artex.lock/pid"], str(winner.pid))
-        shutil.rmtree(self.net_locks / net)
+        shutil.rmtree(self.lock_store(env) / net)
         stdout, stderr = proc.communicate(timeout=10)
         self.assertEqual(proc.returncode, 0, stderr)
         self.assertIn("更新完成", stdout)
@@ -643,8 +690,8 @@ class DockerUpdateTests(unittest.TestCase):
         result, calls = self.run_script(env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any(call[:3] == ["compose", "build", "artex"] for call in calls))
-        self.assertFalse((self.net_locks / net).exists())
-        self.assertFalse((self.net_locks / (net + "reap")).exists())
+        self.assertFalse((self.lock_store(env) / net).exists())
+        self.assertFalse((self.lock_store(env) / (net + "reap")).exists())
 
     def test_directory_lock_signals_exit_before_compose_up(self):
         env = self.env.copy()
@@ -680,7 +727,7 @@ class DockerUpdateTests(unittest.TestCase):
                 calls = [json.loads(line) for line in self.log.read_text().splitlines()]
                 self.assertTrue(any(call[:3] == ["compose", "build", "artex"] for call in calls))
                 self.assertFalse(any("up" in call for call in calls), calls)
-                self.assertFalse((self.net_locks / self.network_name(env)).exists())
+                self.assertFalse((self.lock_store(env) / self.network_name(env)).exists())
 
     def hold_build(self, env):
         env = env.copy()
@@ -801,7 +848,7 @@ class DockerUpdateTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, stderr)
             self.assertIn("更新完成", stdout)
         self.assertEqual(int((self.root / "peak").read_text().strip()), 2)
-        self.assertNotEqual(self.network_name(first), self.network_name(second))
+        self.assertEqual(self.network_name(first), self.network_name(second))
 
     def test_reused_pid_does_not_block_the_directory_lock(self):
         env = self.env.copy()
@@ -857,7 +904,7 @@ class DockerUpdateTests(unittest.TestCase):
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         proc.stdin.write("1\n")
         proc.stdin.flush()
-        mark = self.net_locks / ".swapped"
+        mark = self.lock_store() / ".swapped"
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline and not mark.exists():
             time.sleep(0.05)
@@ -980,7 +1027,7 @@ class DockerUpdateTests(unittest.TestCase):
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         proc.stdin.write("1\n")
         proc.stdin.flush()
-        mark = self.net_locks / ".replaced"
+        mark = self.lock_store() / ".replaced"
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline and not mark.exists():
             time.sleep(0.05)
@@ -989,7 +1036,7 @@ class DockerUpdateTests(unittest.TestCase):
         labels = json.loads((planted / "labels").read_text())
         self.assertEqual(labels["id"], "replacement-id")
         self.assertEqual(labels["artex.lock/pid"], str(holder.pid))
-        removed = (self.net_locks / "rm.log").read_text() if (self.net_locks / "rm.log").exists() else ""
+        removed = (self.lock_store() / "rm.log").read_text() if (self.lock_store() / "rm.log").exists() else ""
         self.assertNotIn(net, removed.splitlines())
         self.assertNotIn("replacement-id", removed.splitlines())
         calls = self.log.read_text() if self.log.exists() else ""
@@ -1033,7 +1080,12 @@ class DockerUpdateTests(unittest.TestCase):
         deadline = time.monotonic() + 15
         held = None
         while time.monotonic() < deadline and held is None:
-            for path in self.net_locks.iterdir():
+            store = self.lock_store(env)
+            if store.is_dir():
+                candidates = store.iterdir()
+            else:
+                candidates = []
+            for path in candidates:
                 if path.is_dir() and (path / "labels").is_file():
                     held = path
                     break
@@ -1063,6 +1115,81 @@ class DockerUpdateTests(unittest.TestCase):
         self.assertTrue(net.is_dir())
         self.assertFalse(any(call[:2] == ["compose", "build"] for call in calls))
 
+    def test_lock_diagnostics_stay_inside_a_private_directory(self):
+        env = self.env.copy()
+        env["TEST_ERR_LOG"] = str(self.root / "err-paths.txt")
+        result, _ = self.run_script(env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = (self.root / "err-paths.txt").read_text()
+        rows = [line.split("\t") for line in text.splitlines()]
+        self.assertGreaterEqual(len(rows), 2)
+        parents = set()
+        for kind, path, mode in rows:
+            self.assertIn(kind, ("create", "start"))
+            self.assertNotIn("/artex-lock-create-", path)
+            self.assertNotIn("/artex-lock-start-", path)
+            self.assertIn("/artex-lock.", path)
+            self.assertEqual(mode, "0o700")
+            parents.add(str(Path(path).parent))
+        self.assertEqual(len(parents), 1)
+
+    def test_colon_daemon_id_reaches_preflight(self):
+        env = self.env.copy()
+        env["TEST_DOCKER_ID"] = "7TRN:RDBF:BCKI:6M5W:ZJ5Q:ABCD:EFGH:IJKL:MNOP:QRST:UVWX:YZ12"
+        result, calls = self.run_script(env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["preflight"], calls)
+        result, calls = self.run_script("install.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["preflight"], calls)
+
+    def test_killed_shell_build_cannot_replace_the_next_image(self):
+        env = self.hold_build(self.env)
+        env["TEST_HOLD_BUILD"] = "1.2"
+        env["TEST_BUILD_TAG_LOG"] = str(self.root / "tags.log")
+        proc = subprocess.Popen(
+            ["bash", str(self.root / "update.sh")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=self.root,
+        )
+        proc.stdin.write("1\n")
+        proc.stdin.flush()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not (self.root / "tags.log").exists():
+            time.sleep(0.05)
+        self.assertTrue((self.root / "tags.log").exists(), "first build did not record an image")
+        proc.kill()
+        proc.wait(timeout=5)
+        result, calls = self.run_script(env=env, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = (self.root / "tags.log").read_text().splitlines()
+        builds = [line.split(" ", 1)[1] for line in lines if line.startswith("build ")]
+        ups = [line.split(" ", 1)[1] for line in lines if line.startswith("up ")]
+        self.assertGreaterEqual(len(builds), 2)
+        self.assertEqual(ups, [builds[-1]])
+        self.assertNotEqual(builds[0], builds[-1])
+        self.assertTrue(builds[-1].startswith("artex-ymh:build-"))
+        self.assertTrue(any(call[:3] == ["compose", "build", "artex"] for call in calls))
+
+    def test_install_starts_the_image_preflight_checked(self):
+        self.env["TEST_COMPOSE_LOG"] = str(self.root / "compose.log")
+        result, calls = self.run_script("install.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(calls.index(["compose", "build"]), calls.index(["preflight"]))
+        ups = [call for call in calls if call[:2] == ["compose", "up"]]
+        self.assertEqual(len(ups), 2)
+        for up in ups:
+            self.assertIn("--no-build", up)
+            pull = up[up.index("--pull") + 1]
+            self.assertEqual(pull, "never")
+        pinned = (self.root / "compose.log").read_text()
+        self.assertIn("sha256:testedpostgres", pinned)
+        self.assertIn("pull_policy: never", pinned)
+
     def test_lock_start_failure_is_not_self_contention(self):
         env = self.env.copy()
         env["TEST_START_FAIL"] = "1"
@@ -1073,7 +1200,9 @@ class DockerUpdateTests(unittest.TestCase):
         self.assertIn("无法启动", result.stderr)
         self.assertNotIn("另一个更新正在构建", result.stdout + result.stderr)
         self.assertLess(time.monotonic() - started, 3)
-        self.assertFalse(any(path.is_dir() for path in self.net_locks.iterdir()))
+        store = self.lock_store(env)
+        if store.exists():
+            self.assertFalse(any(path.is_dir() for path in store.iterdir()))
         self.assertFalse(any(call[:2] == ["compose", "build"] for call in calls))
 
     def test_dotenv_postgres_image_is_used_when_the_shell_is_unset(self):

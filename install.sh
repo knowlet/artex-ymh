@@ -49,18 +49,23 @@ install_docker(){
   # the other checkout's image.
   source scripts/docker_update_lock.sh
   acquire_update_lock
-  # 重跑安装也可能遇到已有 pgdata；必须先验证，不能隐式升级数据库大版本。
-  info "检查 PostgreSQL 数据目录与目标镜像的大版本…"
-  bash scripts/check_postgres_version.sh
+  # Each invocation builds artex under its own tag. A compose build whose
+  # shell was killed can still finish, and must not retag the image that
+  # this invocation starts.
+  pin_artex_image
   info "构建已启用的服务…"
   # A local override may add a service that has build: and no image yet.
   # Building only artex, then starting the project with --no-build, fails
-  # that service after PostgreSQL is already up.
+  # that service after PostgreSQL is already up. Build before preflight so
+  # a postgres build override is the image that gets checked and started.
   docker compose build
+  pin_built_postgres_image
+  info "检查 PostgreSQL 数据目录与目标镜像的大版本…"
+  bash scripts/check_postgres_version.sh
   info "启动 PostgreSQL 并等待健康检查…"
-  docker compose up -d --no-deps --wait --wait-timeout 120 postgres
+  docker compose up -d --no-deps --no-build --pull never --wait --wait-timeout 120 postgres
   info "启动服务…"
-  docker compose up -d --no-build
+  docker compose up -d --no-build --pull never
   ok "启动完成 → http://localhost:8787"
   info "查看日志：docker compose logs -f artex"
 }

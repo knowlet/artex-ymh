@@ -70,7 +70,7 @@ proc_starttime(){
 # Prints the image, or returns 2 when the config or the pull fails.
 # Callers invoke this from a command substitution, so a die here would
 # not stop the script.
-lock_image(){
+configured_postgres_image(){
   local config image
   config=$(docker compose config --format json) || return 2
   image=$(printf '%s\n' "$config" | python3 -c '
@@ -86,6 +86,12 @@ if not isinstance(image, str) or not image.strip():
     sys.exit(1)
 sys.stdout.write(image.strip())
 ') || return 2
+  printf '%s\n' "$image"
+}
+
+lock_image(){
+  local image
+  image=$(configured_postgres_image) || return 2
   if ! docker image inspect "$image" >/dev/null 2>&1; then
     docker pull "$image" >/dev/null || return 2
   fi
@@ -104,13 +110,15 @@ sys.stdout.write(image.strip())
 # and start are separate so a missing sleep does not wait on our own PID.
 start_lock_container(){
   local name="$1" image id running start host pidns uid
-  local create_err start_err create_status start_status create_msg
+  local err_dir create_err start_err create_status start_status create_msg
   image=$(lock_image) || return 2
   start=$(proc_starttime $$ || true)
   host=$(lock_host)
   pidns=$(lock_pidns)
   uid=$(id -u)
-  create_err=/tmp/artex-lock-create-$$-$name
+  err_dir=$(mktemp -d "${TMPDIR:-/tmp}/artex-lock.XXXXXXXX") || return 5
+  create_err=$err_dir/create
+  start_err=$err_dir/start
   create_status=0
   id=$(docker create --name "$name" --network none --pull never --restart no \
       --label "artex.lock/pid=$$" \
@@ -123,28 +131,27 @@ start_lock_container(){
       "$image" infinity 2>"$create_err") || create_status=$?
   if [ "$create_status" -ne 0 ]; then
     create_msg=$(cat "$create_err" 2>/dev/null || true)
-    rm -f "$create_err"
+    rm -rf "$err_dir"
     case "$create_msg" in
       *"already in use"*) return 1 ;;
     esac
     printf '%s\n' "$create_msg" >&2
     return 5
   fi
-  rm -f "$create_err"
   if [ -z "$id" ]; then
+    rm -rf "$err_dir"
     printf '%s\n' "docker create 没有返回容器 ID" >&2
     return 5
   fi
-  start_err=/tmp/artex-lock-start-$$-$name
   start_status=0
   docker start "$id" >/dev/null 2>"$start_err" || start_status=$?
   if [ "$start_status" -ne 0 ]; then
     docker rm -f "$id" >/dev/null 2>&1 || true
     cat "$start_err" >&2
-    rm -f "$start_err"
+    rm -rf "$err_dir"
     return 3
   fi
-  rm -f "$start_err"
+  rm -rf "$err_dir"
   running=$(docker container inspect -f '{{.State.Running}}' "$id" 2>/dev/null || true)
   if [ "$running" != true ]; then
     docker rm -f "$id" >/dev/null 2>&1 || true
@@ -332,16 +339,58 @@ reap_stale_update_lock(){
   UPDATE_LOCK_REAPER_ID=
 }
 
+# One name on every daemon. Container names are already scoped to the
+# daemon that receives the API call, including daemons whose ID contains
+# colons. Encoding the ID into the name rejects those daemons.
+UPDATE_LOCK_NAME=artex-ymh-update-lock
+
+# Build and deploy artex under a tag that belongs to this invocation.
+# A shell killed with SIGKILL does not run the lock trap, and its compose
+# build can still finish. That build must not retag the image this
+# invocation is about to start.
+pin_artex_image(){
+  local nonce tag pin sep base
+  nonce=$(date +%s)-$$
+  tag=artex-ymh:build-$nonce
+  pin=$(mktemp "${TMPDIR:-/tmp}/artex-image.XXXXXX.yml") || die "无法创建镜像覆盖文件，已停止"
+  cat > "$pin" <<EOF
+services:
+  artex:
+    image: $tag
+    pull_policy: never
+EOF
+  sep=${COMPOSE_PATH_SEPARATOR:-:}
+  base=${COMPOSE_FILE:-$PWD/docker-compose.yml}
+  export COMPOSE_FILE="${base}${sep}${pin}"
+  export ARTEX_BUILD_IMAGE=$tag
+}
+
+# After compose build, pin postgres to the image ID just produced so a
+# later retag of the same name cannot start a different build.
+pin_built_postgres_image(){
+  local name id pin sep base
+  name=$(configured_postgres_image) || die "无法读取 Compose 里的 PostgreSQL 镜像，已停止"
+  id=$(docker image inspect "$name" --format '{{.Id}}') || die "无法读取已构建的 PostgreSQL 镜像 ID，已停止：$name"
+  id=$(printf '%s' "$id" | tr -d '[:space:]')
+  [ -n "$id" ] || die "无法读取已构建的 PostgreSQL 镜像 ID，已停止：$name"
+  pin=$(mktemp "${TMPDIR:-/tmp}/artex-pg.XXXXXX.yml") || die "无法创建镜像覆盖文件，已停止"
+  cat > "$pin" <<EOF
+services:
+  postgres:
+    image: $id
+    pull_policy: never
+EOF
+  sep=${COMPOSE_PATH_SEPARATOR:-:}
+  base=${COMPOSE_FILE:-$PWD/docker-compose.yml}
+  export COMPOSE_FILE="${base}${sep}${pin}"
+}
+
 acquire_update_lock(){
-  local daemon_id net
+  local net
   local seen_id seen_pid seen_start announced empty_wait state
   command -v docker >/dev/null 2>&1 || die "未检测到 docker，无法锁定 artex-ymh:local"
-  daemon_id=$(docker info --format '{{.ID}}') || die "无法读取 Docker daemon ID，已停止更新"
-  daemon_id=$(printf '%s' "$daemon_id" | tr -d '[:space:]')
-  case "$daemon_id" in
-    ""|*/*|*..*|*[!A-Za-z0-9._-]*) die "Docker daemon ID 无效，已停止更新" ;;
-  esac
-  net=artexymh$daemon_id
+  docker info --format '{{.ID}}' >/dev/null || die "无法读取 Docker daemon ID，已停止更新"
+  net=$UPDATE_LOCK_NAME
   if [ -z "$(lock_host)" ] || [ -z "$(lock_pidns)" ]; then
     die "无法确认本机或 PID namespace，已停止更新"
   fi
