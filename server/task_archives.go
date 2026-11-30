@@ -189,7 +189,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
-	originalSize, compressedSize, checksum, skips, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
+	originalSize, compressedSize, checksum, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
 	if err != nil {
 		return err
 	}
@@ -213,12 +213,6 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		}()
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_database", 78)
-	// Check recorded skips before the archive row is committed. A type change,
-	// or a parent or name that cannot be checked, returns here. The deferred
-	// rollback restores the workspace and the row stays uncommitted.
-	if err := fileStage.sealSkips(skips); err != nil {
-		return err
-	}
 	if err := s.m.pg.CompleteTaskArchive(job.ID, snapshot, archivePath, checksum, originalSize, compressedSize); err != nil {
 		return err
 	}

@@ -113,3 +113,39 @@ func writeExtractFile(dirfd int, name string, header *tar.Header, r io.Reader) e
 	closeErr := file.Close()
 	return errors.Join(copyErr, closeErr)
 }
+
+func openArchiveRoot(path string) (int, error) {
+	for {
+		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return -1, &os.PathError{Op: "open", Path: path, Err: err}
+		}
+		return fd, nil
+	}
+}
+
+func openatArchive(dirfd int, name string, flags int) (int, error) {
+	for {
+		fd, err := unix.Openat(dirfd, name, flags, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return fd, err
+	}
+}
+
+func syncArchiveDir(dir string) error {
+	fd, err := openArchiveRoot(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := unix.Fsync(fd)
+	closeErr := unix.Close(fd)
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
