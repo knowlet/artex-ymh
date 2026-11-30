@@ -62,12 +62,30 @@ proc_starttime(){
   printf '%s\n' "$value"
 }
 
-# Image that can stay running for the whole critical section. Prefer one
-# already present. Otherwise pull the Postgres image this deploy uses.
-# Prints the image, or returns 2 when it cannot be pulled. Callers invoke
-# this from a command substitution, so a die here would not stop the script.
+# Image that can stay running for the whole critical section. Compose
+# resolves the postgres service image from .env and from service
+# overrides. The shell variable POSTGRES_IMAGE is not that result: an
+# override that exists only in .env still has to select the cached image
+# instead of pulling the file's default.
+# Prints the image, or returns 2 when the config or the pull fails.
+# Callers invoke this from a command substitution, so a die here would
+# not stop the script.
 lock_image(){
-  local image=${POSTGRES_IMAGE:-postgres:16-alpine}
+  local config image
+  config=$(docker compose config --format json) || return 2
+  image=$(printf '%s\n' "$config" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except json.JSONDecodeError:
+    sys.exit(1)
+services = doc.get("services") or {}
+postgres = services.get("postgres") or {}
+image = postgres.get("image") or ""
+if not isinstance(image, str) or not image.strip():
+    sys.exit(1)
+sys.stdout.write(image.strip())
+') || return 2
   if ! docker image inspect "$image" >/dev/null 2>&1; then
     docker pull "$image" >/dev/null || return 2
   fi
@@ -121,7 +139,7 @@ take_lock_container(){
     return 1
   fi
   if [ "$status" -eq 2 ]; then
-    die "无法拉取锁容器镜像：${POSTGRES_IMAGE:-postgres:16-alpine}"
+    die "无法准备更新锁的 PostgreSQL 镜像，已停止。确认 Compose 配置里的 postgres 镜像已在本机或可以拉取。"
   fi
   die "锁容器没有保持运行，已停止。更新锁必须是正在运行的容器，否则 prune 会把它删掉。"
 }

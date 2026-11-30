@@ -121,7 +121,37 @@ class DockerUpdateTests(unittest.TestCase):
             "        shutil.rmtree(net_root() / target)\n"
             "    sys.exit(0)\n"
             "\n"
+            "if args[:3] == ['compose', 'config', '--format']:\n"
+            "    # Compose: a shell variable wins, otherwise .env, otherwise the\n"
+            "    # file default used by this repository.\n"
+            "    image = os.environ.get('POSTGRES_IMAGE', '')\n"
+            "    if not image and Path('.env').is_file():\n"
+            "        for line in Path('.env').read_text().splitlines():\n"
+            "            line = line.strip()\n"
+            "            if not line or line.startswith('#') or '=' not in line:\n"
+            "                continue\n"
+            "            key, value = line.split('=', 1)\n"
+            "            if key.strip() == 'POSTGRES_IMAGE':\n"
+            "                image = value.strip().strip('\"').strip(\"'\")\n"
+            "                break\n"
+            "    if not image:\n"
+            "        image = 'postgres:16-alpine'\n"
+            "    sys.stdout.write(json.dumps({'services': {'postgres': {'image': image}}}))\n"
+            "    sys.exit(0)\n"
             "if args[:2] == ['image', 'inspect']:\n"
+            "    image = args[-1]\n"
+            "    with open(os.environ['TEST_IMAGE_LOG'], 'a') as log:\n"
+            "        log.write('inspect ' + image + '\\n')\n"
+            "    cached = os.environ.get('TEST_CACHED_IMAGES', '')\n"
+            "    if cached and image not in cached.split(','):\n"
+            "        sys.exit(1)\n"
+            "    sys.exit(0)\n"
+            "if args[:1] == ['pull']:\n"
+            "    image = args[-1]\n"
+            "    with open(os.environ['TEST_IMAGE_LOG'], 'a') as log:\n"
+            "        log.write('pull ' + image + '\\n')\n"
+            "    if os.environ.get('TEST_PULL_FAIL') == '1':\n"
+            "        sys.exit(1)\n"
             "    sys.exit(0)\n"
             "if args[:1] == ['run']:\n"
             "    labels = {}\n"
@@ -209,6 +239,7 @@ class DockerUpdateTests(unittest.TestCase):
             XDG_STATE_HOME=str(self.root / "ignored-xdg"),
             TEST_DOCKER_ID=self.root.name,
             TEST_NET_LOCKS=str(self.net_locks),
+            TEST_IMAGE_LOG=str(self.root / "images.log"),
         )
         (self.root / "tmp").mkdir()
 
@@ -512,6 +543,7 @@ class DockerUpdateTests(unittest.TestCase):
             "ps",
             "readlink",
             "hostname",
+            "python3",
             "mkdir",
             "cat",
             "rm",
@@ -1005,6 +1037,34 @@ class DockerUpdateTests(unittest.TestCase):
         self.assertIn("更新锁没有进程号", result.stderr)
         self.assertTrue(net.is_dir())
         self.assertFalse(any(call[:2] == ["compose", "build"] for call in calls))
+
+    def test_dotenv_postgres_image_is_used_when_the_shell_is_unset(self):
+        env = self.env.copy()
+        env.pop("POSTGRES_IMAGE", None)
+        env["TEST_CACHED_IMAGES"] = "postgres:17-alpine"
+        env["TEST_PULL_FAIL"] = "1"
+        (self.root / ".env").write_text(
+            "POSTGRES_PASSWORD=fixture-only\nPOSTGRES_IMAGE=postgres:17-alpine\n"
+        )
+        (self.root / "docker-compose.yml").write_text(
+            "services:\n"
+            "  postgres:\n"
+            "    image: ${POSTGRES_IMAGE:-postgres:16-alpine}\n"
+            "  artex:\n"
+            "    image: artex-ymh:local\n"
+        )
+        result, calls = self.run_script(env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("更新完成", result.stdout)
+        self.assertTrue(any(call[:3] == ["compose", "build", "artex"] for call in calls))
+        image_log = (self.root / "images.log").read_text()
+        self.assertIn("inspect postgres:17-alpine", image_log)
+        self.assertNotIn("postgres:16-alpine", image_log)
+        self.assertNotIn("pull ", image_log)
+        self.assertEqual(
+            (self.root / ".env").read_text(),
+            "POSTGRES_PASSWORD=fixture-only\nPOSTGRES_IMAGE=postgres:17-alpine\n",
+        )
 
 
 if __name__ == "__main__":
