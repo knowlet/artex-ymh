@@ -3,66 +3,242 @@
 package server
 
 import (
+	"archive/tar"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
-// openTaskArchiveRegular opens path with O_RDONLY|O_NONBLOCK|O_NOFOLLOW and
-// returns that descriptor only when Fstat shows a regular file. O_NONBLOCK
-// keeps a FIFO swapped in after the directory listing from blocking open.
-// O_NOFOLLOW refuses a symlink swapped in at the same point. The FileInfo is
-// from Fstat of this descriptor, and the caller copies this same file.
-func openTaskArchiveRegular(path string) (*os.File, fs.FileInfo, error) {
-	fd, err := openTaskArchiveNoFollow(path)
+type archiveEntryKind int
+
+const (
+	archiveKindRegular archiveEntryKind = iota
+	archiveKindDirectory
+	archiveKindSymlink
+	archiveKindSpecial
+)
+
+type archiveDirFrame struct {
+	fd      int
+	path    string
+	rel     string
+	entries []fs.DirEntry
+	index   int
+}
+
+// archivePayloadFiles walks payloadDir from an open directory descriptor.
+// Each child is opened with openat and O_NOFOLLOW relative to the directory
+// that was listed. O_NOFOLLOW on a path open covers only the final component,
+// so a parent replaced by a symlink would otherwise redirect the copy.
+func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) error {
+	fd, err := openArchiveRoot(payloadDir)
+	if err != nil {
+		return err
+	}
+	entries, err := readDirFD(fd, payloadDir)
+	if err != nil {
+		_ = unix.Close(fd)
+		return err
+	}
+	frames := []archiveDirFrame{{fd: fd, path: payloadDir, entries: entries}}
+	defer func() { closeArchiveFrames(frames) }()
+	for len(frames) > 0 {
+		last := len(frames) - 1
+		if frames[last].index >= len(frames[last].entries) {
+			fd := frames[last].fd
+			frames[last].fd = -1
+			frames = frames[:last]
+			_ = unix.Close(fd)
+			continue
+		}
+		entry := frames[last].entries[frames[last].index]
+		frames[last].index++
+		parent := frames[last]
+		next, err := archiveListedEntry(w, parent.fd, parent.path, parent.rel, entry, originalSize)
+		if err != nil {
+			return err
+		}
+		if next != nil {
+			frames = append(frames, *next)
+		}
+	}
+	return nil
+}
+
+func closeArchiveFrames(frames []archiveDirFrame) {
+	for i := range frames {
+		if frames[i].fd >= 0 {
+			_ = unix.Close(frames[i].fd)
+			frames[i].fd = -1
+		}
+	}
+}
+
+func archiveListedEntry(w *tar.Writer, dirfd int, parentPath, parentRel string, entry fs.DirEntry, originalSize *int64) (*archiveDirFrame, error) {
+	name := entry.Name()
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+		return nil, fmt.Errorf("task archive entry %q has an invalid name", name)
+	}
+	path := filepath.Join(parentPath, name)
+	rel := name
+	if parentRel != "" {
+		rel = parentRel + "/" + name
+	}
+	kind, err := classifyArchiveEntry(dirfd, entry, path)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case archiveKindSymlink:
+		// 归档格式端到端只支持普通文件与目录（解包端对其它类型直接报错），
+		// 无法还原符号链接。跳过而非整包失败：不读取链接目标，也不写入 symlink 条目。
+		logTaskArchiveSkipSymlink(path)
+		return nil, nil
+	case archiveKindSpecial:
+		// A FIFO, socket, or device already visible here is not opened.
+		// FIFOs could block open; sockets make tar.FileInfoHeader fail.
+		logTaskArchiveSkipSpecial(path)
+		return nil, nil
+	case archiveKindDirectory:
+		return openArchiveDirectory(w, dirfd, name, path, rel)
+	default:
+		// The listing and the open are different lookups. A process that kept
+		// its cwd after staging can swap this name before openat.
+		if taskArchiveBeforeOpen != nil {
+			taskArchiveBeforeOpen(path)
+		}
+		return nil, archiveRegularChild(w, dirfd, name, path, rel, originalSize)
+	}
+}
+
+func openArchiveDirectory(w *tar.Writer, dirfd int, name, path, rel string) (*archiveDirFrame, error) {
+	fd, err := openatArchive(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
-			return nil, nil, errTaskArchiveSkipSymlink
+			logTaskArchiveSkipSymlink(path)
+			return nil, nil
 		}
-		// A unix socket path fails open with ENXIO. Some systems also return
-		// ENXIO for a FIFO that has no writer. There is no descriptor to copy.
-		if errors.Is(err, unix.ENXIO) {
-			return nil, nil, errTaskArchiveSkipSpecial
-		}
-		return nil, nil, err
+		return nil, &os.PathError{Op: "openat", Path: path, Err: err}
 	}
-	regular, err := archiveFDIsRegular(fd)
+	info, err := fileInfoFromFD(fd, path)
 	if err != nil {
-		unix.Close(fd)
-		return nil, nil, &os.PathError{Op: "fstat", Path: path, Err: err}
+		_ = unix.Close(fd)
+		return nil, err
 	}
-	if !regular {
-		unix.Close(fd)
-		return nil, nil, errTaskArchiveSkipSpecial
+	if !info.IsDir() {
+		_ = unix.Close(fd)
+		return nil, errTaskArchiveDirectory(path)
+	}
+	if err := writeTaskArchiveHeader(w, info, rel); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	entries, err := readDirFD(fd, path)
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	return &archiveDirFrame{fd: fd, path: path, rel: rel, entries: entries}, nil
+}
+
+func archiveRegularChild(w *tar.Writer, dirfd int, name, path, rel string, originalSize *int64) error {
+	fd, err := openatArchive(dirfd, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOFOLLOW)
+	if err != nil {
+		return classifyRegularOpenError(dirfd, name, path, err)
+	}
+	info, err := fileInfoFromFD(fd, path)
+	if err != nil {
+		_ = unix.Close(fd)
+		return err
+	}
+	if info.IsDir() {
+		// Listed as a file, so this walk will not descend. Skipping the
+		// directory would drop its children and still let the archive succeed.
+		_ = unix.Close(fd)
+		return errTaskArchiveDirectory(path)
+	}
+	if !info.Mode().IsRegular() {
+		_ = unix.Close(fd)
+		logTaskArchiveSkipSpecial(path)
+		return nil
 	}
 	// Regular-file reads must not observe O_NONBLOCK. The flag is only there
 	// so open of a raced-in FIFO returns.
-	if err := unix.SetNonblock(fd, false); err != nil {
-		unix.Close(fd)
-		return nil, nil, &os.PathError{Op: "setnonblock", Path: path, Err: err}
+	if err := setArchiveBlocking(fd); err != nil {
+		_ = unix.Close(fd)
+		return &os.PathError{Op: "setnonblock", Path: path, Err: err}
 	}
 	file := os.NewFile(uintptr(fd), path)
 	if file == nil {
-		unix.Close(fd)
-		return nil, nil, &os.PathError{Op: "open", Path: path, Err: unix.EBADF}
+		_ = unix.Close(fd)
+		return &os.PathError{Op: "open", Path: path, Err: unix.EBADF}
 	}
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, nil, err
-	}
-	if !info.Mode().IsRegular() {
-		file.Close()
-		return nil, nil, errTaskArchiveSkipSpecial
-	}
-	return file, info, nil
+	return storeOpenedTaskArchiveFile(w, file, info, rel, originalSize)
 }
 
-func openTaskArchiveNoFollow(path string) (int, error) {
+func classifyRegularOpenError(dirfd int, name, path string, err error) error {
+	switch {
+	case errors.Is(err, unix.ELOOP):
+		logTaskArchiveSkipSymlink(path)
+		return nil
+	case errors.Is(err, unix.ENXIO):
+		// A unix socket path fails open with ENXIO. Some systems also return
+		// ENXIO for a FIFO that has no writer. There is no descriptor to copy.
+		logTaskArchiveSkipSpecial(path)
+		return nil
+	case errors.Is(err, unix.EISDIR):
+		return errTaskArchiveDirectory(path)
+	case errors.Is(err, unix.EACCES):
+		// Mode 000 on a FIFO fails open before fstat. A FIFO confirmed without
+		// following a link is skipped; any other EACCES still fails the archive.
+		var st unix.Stat_t
+		if statErr := fstatatNoFollow(dirfd, name, &st); statErr == nil && st.Mode&unix.S_IFMT == unix.S_IFIFO {
+			logTaskArchiveSkipSpecial(path)
+			return nil
+		}
+	}
+	return &os.PathError{Op: "openat", Path: path, Err: err}
+}
+
+func classifyArchiveEntry(dirfd int, entry fs.DirEntry, path string) (archiveEntryKind, error) {
+	mode := entry.Type()
+	if mode == ^fs.FileMode(0) {
+		var st unix.Stat_t
+		if err := fstatatNoFollow(dirfd, entry.Name(), &st); err != nil {
+			return 0, &os.PathError{Op: "fstatat", Path: path, Err: err}
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFLNK:
+			return archiveKindSymlink, nil
+		case unix.S_IFDIR:
+			return archiveKindDirectory, nil
+		case unix.S_IFREG:
+			return archiveKindRegular, nil
+		default:
+			return archiveKindSpecial, nil
+		}
+	}
+	switch {
+	case mode&os.ModeSymlink != 0:
+		return archiveKindSymlink, nil
+	case mode.IsDir():
+		return archiveKindDirectory, nil
+	case mode&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice|os.ModeCharDevice|os.ModeIrregular) != 0:
+		return archiveKindSpecial, nil
+	default:
+		return archiveKindRegular, nil
+	}
+}
+
+func openArchiveRoot(path string) (int, error) {
 	for {
-		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
@@ -73,16 +249,78 @@ func openTaskArchiveNoFollow(path string) (int, error) {
 	}
 }
 
-func archiveFDIsRegular(fd int) (bool, error) {
-	var st unix.Stat_t
+func openatArchive(dirfd int, name string, flags int) (int, error) {
 	for {
-		err := unix.Fstat(fd, &st)
+		fd, err := unix.Openat(dirfd, name, flags, 0)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
-		if err != nil {
-			return false, err
-		}
-		return st.Mode&unix.S_IFMT == unix.S_IFREG, nil
+		return fd, err
 	}
+}
+
+func fstatatNoFollow(dirfd int, name string, st *unix.Stat_t) error {
+	for {
+		err := unix.Fstatat(dirfd, name, st, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err
+	}
+}
+
+func setArchiveBlocking(fd int) error {
+	for {
+		err := unix.SetNonblock(fd, false)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err
+	}
+}
+
+func dupFD(fd int) (int, error) {
+	for {
+		dup, err := unix.Dup(fd)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return dup, err
+	}
+}
+
+func dupOSFile(fd int, name string) (*os.File, error) {
+	dup, err := dupFD(fd)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(dup), name)
+	if file == nil {
+		_ = unix.Close(dup)
+		return nil, unix.EBADF
+	}
+	return file, nil
+}
+
+func readDirFD(fd int, name string) ([]fs.DirEntry, error) {
+	file, err := dupOSFile(fd, name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	entries, err := file.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	return entries, nil
+}
+
+func fileInfoFromFD(fd int, name string) (fs.FileInfo, error) {
+	file, err := dupOSFile(fd, name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return file.Stat()
 }

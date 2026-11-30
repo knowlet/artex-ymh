@@ -519,17 +519,42 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 	return staged, false, nil
 }
 
-// Returned by openTaskArchiveRegular when the opened inode must not be stored.
-// Symlinks are skipped rather than followed; other non-regular files are skipped
-// rather than failing the archive.
+// errTaskArchiveSkipSymlink and errTaskArchiveSkipSpecial mean the entry is
+// left out of the archive. errTaskArchiveReplacedByDirectory is not a skip: a
+// path listed as a regular file that is a directory when opened must fail the
+// archive. The walk will not visit that directory's children, so skipping it
+// would let stage.commit delete them.
 var (
-	errTaskArchiveSkipSymlink = errors.New("task archive symlink")
-	errTaskArchiveSkipSpecial = errors.New("task archive non-regular file")
+	errTaskArchiveSkipSymlink         = errors.New("task archive symlink")
+	errTaskArchiveSkipSpecial         = errors.New("task archive non-regular file")
+	errTaskArchiveReplacedByDirectory = errors.New("task archive entry was replaced by a directory")
 )
 
+func errTaskArchiveDirectory(path string) error {
+	return &os.PathError{Op: "open", Path: path, Err: errTaskArchiveReplacedByDirectory}
+}
+
+func logTaskArchiveSkipSymlink(path string) {
+	log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", path)
+}
+
+func logTaskArchiveSkipSpecial(path string) {
+	log.Printf("[task-archive] 跳过非普通文件（归档不支持）：%s", path)
+}
+
+func storeOpenedTaskArchiveFile(w *tar.Writer, input io.ReadCloser, info fs.FileInfo, relative string, originalSize *int64) error {
+	if err := writeTaskArchiveHeader(w, info, relative); err != nil {
+		_ = input.Close()
+		return err
+	}
+	*originalSize += info.Size()
+	_, copyErr := io.Copy(w, input)
+	return errors.Join(copyErr, input.Close())
+}
+
 // taskArchiveBeforeOpen, if set, runs after a non-directory path has been
-// listed as a regular file and before that path is opened. Tests replace the
-// file in that window.
+// listed as a regular file and before that entry is opened. Tests replace the
+// file in that window. Production leaves it nil.
 var taskArchiveBeforeOpen func(path string)
 
 func writeTaskArchiveHeader(w *tar.Writer, info fs.FileInfo, relative string) error {
@@ -587,61 +612,7 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		return 0, 0, "", err
 	}
 	tarWriter := tar.NewWriter(encoder)
-	walkErr := filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		relative, err := filepath.Rel(payloadDir, current)
-		if err != nil || relative == "." {
-			return err
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			// 归档格式端到端只支持普通文件与目录（解包端对其它类型直接报错），
-			// 无法还原符号链接。跳过而非整包失败：不读取链接目标(lstat，不越出目录树)，
-			// 也不写入 symlink 条目；链接指向树内时目标文件本身仍会被单独遍历归档。
-			log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", current)
-			return nil
-		}
-		if entry.IsDir() {
-			return writeTaskArchiveHeader(tarWriter, info, relative)
-		}
-		if !info.Mode().IsRegular() {
-			// A FIFO, socket, or device already visible here is not opened.
-			// FIFOs could block os.Open; sockets make tar.FileInfoHeader fail.
-			log.Printf("[task-archive] 跳过非普通文件（归档不支持）：%s", current)
-			return nil
-		}
-		// This stat and the open are different lookups. Staging renames the
-		// workspace, but a process that kept its cwd can swap in a FIFO before
-		// open and stall the single archive worker. Re-check the descriptor.
-		if taskArchiveBeforeOpen != nil {
-			taskArchiveBeforeOpen(current)
-		}
-		input, info, err := openTaskArchiveRegular(current)
-		if err != nil {
-			if errors.Is(err, errTaskArchiveSkipSymlink) {
-				log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", current)
-				return nil
-			}
-			if errors.Is(err, errTaskArchiveSkipSpecial) {
-				log.Printf("[task-archive] 跳过非普通文件（归档不支持）：%s", current)
-				return nil
-			}
-			return err
-		}
-		if err := writeTaskArchiveHeader(tarWriter, info, relative); err != nil {
-			_ = input.Close()
-			return err
-		}
-		originalSize += info.Size()
-		_, copyErr := io.Copy(tarWriter, input)
-		closeErr := input.Close()
-		return errors.Join(copyErr, closeErr)
-	})
+	walkErr := archivePayloadFiles(tarWriter, payloadDir, &originalSize)
 	if walkErr != nil {
 		_ = tarWriter.Close()
 		_ = encoder.Close()

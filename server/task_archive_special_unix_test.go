@@ -115,22 +115,25 @@ func TestTaskArchiveSkipsFIFOSwappedAfterListing(t *testing.T) {
 		}
 		st, err := os.Lstat(path)
 		if err != nil {
-			t.Fatalf("lstat before swap: %v", err)
+			t.Errorf("lstat before swap: %v", err)
+			return
 		}
 		if !st.Mode().IsRegular() {
-			t.Fatalf("listed file is %v, want a regular file", st.Mode())
+			t.Errorf("listed file is %v, want a regular file", st.Mode())
+			return
 		}
 		if err := os.Remove(path); err != nil {
-			t.Fatalf("remove listed file: %v", err)
+			t.Errorf("remove listed file: %v", err)
+			return
 		}
 		if err := syscall.Mkfifo(path, 0o600); err != nil {
-			t.Fatalf("mkfifo: %v", err)
+			t.Errorf("mkfifo: %v", err)
 		}
 	}
 
 	archivePath := filepath.Join(t.TempDir(), "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
-	_, _, checksum, err := writeTaskArchivePackage(archivePath, payload, snapshot)
+	checksum, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
 	if err != nil {
 		t.Fatalf("archive blocked or failed after a listed file became a FIFO: %v", err)
 	}
@@ -150,5 +153,168 @@ func TestTaskArchiveSkipsFIFOSwappedAfterListing(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(extracted, "a-victim.txt")); !os.IsNotExist(err) {
 		t.Fatalf("FIFO swapped in after listing was archived: %v", err)
+	}
+}
+
+// TestTaskArchiveSkipsUnreadableFIFOSwappedAfterListing covers a mode-000 FIFO.
+// Open returns EACCES before fstat, and that must be a skip rather than an
+// archive failure.
+func TestTaskArchiveSkipsUnreadableFIFOSwappedAfterListing(t *testing.T) {
+	payload := t.TempDir()
+	for name, body := range map[string]string{
+		"a-victim.txt": "replace me",
+		"b-keep.txt":   "keep",
+	} {
+		if err := os.WriteFile(filepath.Join(payload, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { taskArchiveBeforeOpen = nil })
+	taskArchiveBeforeOpen = func(path string) {
+		if filepath.Base(path) != "a-victim.txt" {
+			return
+		}
+		if err := os.Remove(path); err != nil {
+			t.Errorf("remove listed file: %v", err)
+			return
+		}
+		if err := syscall.Mkfifo(path, 0); err != nil {
+			t.Errorf("mkfifo: %v", err)
+		}
+	}
+
+	archivePath := filepath.Join(t.TempDir(), "archive.tar.zst")
+	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
+	checksum, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
+	if err != nil {
+		t.Fatalf("unreadable FIFO aborted the archive: %v", err)
+	}
+	extracted := filepath.Join(t.TempDir(), "restore")
+	if err := extractTaskArchivePackage(archivePath, checksum, extracted); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(extracted, "b-keep.txt"))
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("restored b-keep.txt = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(extracted, "a-victim.txt")); !os.IsNotExist(err) {
+		t.Fatalf("mode-000 FIFO was archived: %v", err)
+	}
+}
+
+// TestTaskArchiveSkipsSymlinkSwappedAfterListing replaces a listed file with a
+// symlink. The archive must not store the target's bytes under that name.
+func TestTaskArchiveSkipsSymlinkSwappedAfterListing(t *testing.T) {
+	root := t.TempDir()
+	payload := filepath.Join(root, "payload")
+	if err := os.MkdirAll(payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(root, "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(payload, "a-victim.txt"), []byte("replace me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(payload, "b-keep.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { taskArchiveBeforeOpen = nil })
+	taskArchiveBeforeOpen = func(path string) {
+		if filepath.Base(path) != "a-victim.txt" {
+			return
+		}
+		if err := os.Remove(path); err != nil {
+			t.Errorf("remove listed file: %v", err)
+			return
+		}
+		if err := os.Symlink(outside, path); err != nil {
+			t.Errorf("symlink: %v", err)
+		}
+	}
+
+	archivePath := filepath.Join(root, "archive.tar.zst")
+	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
+	checksum, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
+	if err != nil {
+		t.Fatalf("symlink swapped in after listing failed the archive: %v", err)
+	}
+	extracted := filepath.Join(root, "restore")
+	if err := extractTaskArchivePackage(archivePath, checksum, extracted); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(extracted, "b-keep.txt"))
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("restored b-keep.txt = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(extracted, "a-victim.txt")); !os.IsNotExist(err) {
+		t.Fatalf("symlink swapped in after listing was archived: %v", err)
+	}
+}
+
+// TestTaskArchiveDoesNotFollowParentReplacedBySymlink replaces a parent
+// directory with a symlink after that directory has been opened and its child
+// listed. The child must be copied from the opened directory, not from the
+// symlink target.
+func TestTaskArchiveDoesNotFollowParentReplacedBySymlink(t *testing.T) {
+	root := t.TempDir()
+	payload := filepath.Join(root, "payload")
+	outside := filepath.Join(root, "outside")
+	if err := os.MkdirAll(filepath.Join(payload, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(payload, "sub", "secret.txt"), []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(payload, "b-keep.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { taskArchiveBeforeOpen = nil })
+	taskArchiveBeforeOpen = func(path string) {
+		if filepath.Base(path) != "secret.txt" {
+			return
+		}
+		sub := filepath.Dir(path)
+		if err := os.Rename(sub, sub+".orig"); err != nil {
+			t.Errorf("rename parent: %v", err)
+			return
+		}
+		if err := os.Symlink(outside, sub); err != nil {
+			t.Errorf("replace parent with symlink: %v", err)
+		}
+	}
+
+	archivePath := filepath.Join(root, "archive.tar.zst")
+	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
+	checksum, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
+	if err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+	extracted := filepath.Join(root, "restore")
+	if err := extractTaskArchivePackage(archivePath, checksum, extracted); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(extracted, "sub", "secret.txt"))
+	if err != nil || string(got) != "inside" {
+		t.Fatalf("archived sub/secret.txt = %q, %v; want the file from the opened directory", got, err)
+	}
+	got, err = os.ReadFile(filepath.Join(extracted, "b-keep.txt"))
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("restored b-keep.txt = %q, %v", got, err)
+	}
+	replaced, lerr := os.Lstat(filepath.Join(payload, "sub"))
+	if lerr != nil || replaced.Mode()&os.ModeSymlink == 0 {
+		mode := os.FileMode(0)
+		if replaced != nil {
+			mode = replaced.Mode()
+		}
+		t.Fatalf("parent directory was not replaced before the child was read: mode=%v err=%v", mode, lerr)
 	}
 }

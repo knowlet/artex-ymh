@@ -4,13 +4,38 @@ import (
 	"archive/tar"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/klauspost/compress/zstd"
 )
+
+// writeTaskArchiveWithin fails the test if packaging is still running after
+// 5s. A FIFO swapped in for a listed file must not block the archive worker
+// until the package timeout.
+func writeTaskArchiveWithin(t *testing.T, archivePath, payload string, snapshot *pgdb.TaskArchiveSnapshot) (string, error) {
+	t.Helper()
+	type result struct {
+		checksum string
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, _, checksum, err := writeTaskArchivePackage(archivePath, payload, snapshot)
+		done <- result{checksum, err}
+	}()
+	select {
+	case res := <-done:
+		return res.checksum, res.err
+	case <-time.After(5 * time.Second):
+		t.Fatal("archive still running after 5s")
+	}
+	return "", nil
+}
 
 func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	dataDir := t.TempDir()
@@ -253,4 +278,91 @@ func TestTaskArchivePackageRejectsTraversal(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape.txt")); !os.IsNotExist(err) {
 		t.Fatalf("traversal wrote outside destination: %v", err)
 	}
+}
+
+// TestTaskArchiveFailsWhenListedFileBecomesDirectory replaces a listed regular
+// file with a directory before it is opened. The archive must fail. Committing
+// the stage would delete that directory, so the failure path rolls it back and
+// the directory's contents must still be readable.
+func TestTaskArchiveFailsWhenListedFileBecomesDirectory(t *testing.T) {
+	dataDir := t.TempDir()
+	taskID := "42"
+	taskDir := filepath.Join(dataDir, "tasks", taskID)
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(taskDir, "a-victim.txt")
+	keep := filepath.Join(taskDir, "keep.txt")
+	if err := os.WriteFile(victim, []byte("replace me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskArchiveFiles(dataDir, 1, taskID, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { taskArchiveBeforeOpen = nil })
+	taskArchiveBeforeOpen = func(path string) {
+		if filepath.Base(path) != "a-victim.txt" {
+			return
+		}
+		st, err := os.Lstat(path)
+		if err != nil {
+			t.Errorf("lstat before swap: %v", err)
+			return
+		}
+		if !st.Mode().IsRegular() {
+			t.Errorf("listed file is %v, want a regular file", st.Mode())
+			return
+		}
+		if err := os.Remove(path); err != nil {
+			t.Errorf("remove listed file: %v", err)
+			return
+		}
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Errorf("replace file with directory: %v", err)
+			return
+		}
+		if err := os.WriteFile(filepath.Join(path, "secret.txt"), []byte("kept"), 0o600); err != nil {
+			t.Errorf("write directory contents: %v", err)
+		}
+	}
+
+	archivePath := taskArchivePath(dataDir, 1, taskID)
+	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: 7}
+	fdsBefore := openFDCount()
+	_, err = writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot)
+	if err != nil {
+		if rbErr := stage.rollback(); rbErr != nil {
+			t.Fatalf("archive: %v; rollback: %v", err, rbErr)
+		}
+	} else if commitErr := stage.commit(); commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if fdsAfter := openFDCount(); fdsBefore >= 0 && fdsAfter != fdsBefore {
+		t.Errorf("open file descriptors before=%d after=%d", fdsBefore, fdsAfter)
+	}
+	if !errors.Is(err, errTaskArchiveReplacedByDirectory) {
+		t.Errorf("archive error = %v, want a listed file replaced by a directory", err)
+	}
+	got, readErr := os.ReadFile(filepath.Join(victim, "secret.txt"))
+	if readErr != nil || string(got) != "kept" {
+		t.Errorf("directory contents after the failed archive = %q, %v", got, readErr)
+	}
+	got, readErr = os.ReadFile(keep)
+	if readErr != nil || string(got) != "keep" {
+		t.Errorf("restored %s = %q, %v", keep, got, readErr)
+	}
+}
+
+// openFDCount reports process file descriptors on Linux, or -1 where that
+// count is not available. Callers use it to catch a descriptor leak.
+func openFDCount() int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return -1
+	}
+	return len(entries)
 }

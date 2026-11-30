@@ -1,4 +1,4 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package server
 
@@ -8,8 +8,9 @@ import (
 )
 
 // openTaskArchiveRegular opens path and returns it only when Stat on that
-// descriptor shows a regular file. Unix uses a non-blocking, no-follow open;
-// other platforms have no FIFO race of that form.
+// descriptor shows a regular file. A directory is an error, not a skip.
+// Windows has its own opener. This fallback follows a symlink swapped in
+// after the listing.
 func openTaskArchiveRegular(path string) (*os.File, fs.FileInfo, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -19,6 +20,10 @@ func openTaskArchiveRegular(path string) (*os.File, fs.FileInfo, error) {
 	if err != nil {
 		file.Close()
 		return nil, nil, err
+	}
+	if info.IsDir() {
+		file.Close()
+		return nil, nil, errTaskArchiveDirectory(path)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		file.Close()
