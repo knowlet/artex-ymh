@@ -51,6 +51,8 @@ class PostgresVersionTests(unittest.TestCase):
             "        doc = {'services': {'postgres': {}}}\n"
             "    elif mode == 'subpath':\n"
             "        doc = {'services': {'postgres': {'volumes': [{'type': 'volume', 'source': 'pgdata', 'target': '/var/lib/postgresql/data', 'volume': {'subpath': 'cluster'}}]}}, 'volumes': {'pgdata': {'name': 'test_pgdata'}}}\n"
+            "    elif mode == 'subpath-padded':\n"
+            "        doc = {'services': {'postgres': {'volumes': [{'type': 'volume', 'source': 'pgdata', 'target': '/var/lib/postgresql/data', 'volume': {'subpath': ' . '}}]}}, 'volumes': {'pgdata': {'name': 'test_pgdata'}}}\n"
             "    elif mode == 'subpath-root':\n"
             "        doc = {'services': {'postgres': {'volumes': [{'type': 'volume', 'source': 'pgdata', 'target': '/var/lib/postgresql/data', 'volume': {'subpath': '.'}}]}}, 'volumes': {'pgdata': {'name': 'test_pgdata'}}}\n"
             "    else:\n"
@@ -221,6 +223,14 @@ exec bash "$PREFLIGHT_SCRIPT"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("volume.subpath", result.stderr)
         self.assertIn("cluster", result.stderr)
+        self.assertNotIn("may be initialized", result.stdout)
+
+    def test_whitespace_subpath_is_not_the_volume_root(self):
+        self.env["TEST_VOLUME_CONFIG"] = "subpath-padded"
+        result = self.run_guard()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("volume.subpath", result.stderr)
+        self.assertIn("' . '", result.stderr)
         self.assertNotIn("may be initialized", result.stdout)
 
     def test_root_volume_subpath_still_reaches_the_cluster(self):

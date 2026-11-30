@@ -36,7 +36,11 @@ def root_subpath(mount):
     volume = mount.get("volume") or {}
     if not isinstance(volume, dict):
         return ""
-    return str(volume.get("subpath") or "").strip()
+    value = volume.get("subpath")
+    if value is None:
+        return ""
+    # Do not strip. " . " is a directory name, not the volume root ".".
+    return str(value)
 
 for mount in postgres.get("volumes") or []:
     if not isinstance(mount, dict):

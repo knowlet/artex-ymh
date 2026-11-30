@@ -93,19 +93,26 @@ sys.stdout.write(image.strip())
 }
 
 # Print the new container ID.
-# 1: the name is already taken.
+# 1: the name is already taken. Only this status is lock contention.
 # 2: the image could not be pulled.
-# 3: the container did not stay running.
+# 3: the container was created but did not start. It has been removed by ID.
+# 5: create failed for a reason other than a name conflict.
 # A stopped container is removed by docker container prune, and an unused
 # network is removed by network prune, so the lock has to be running.
+# docker run hides a start failure behind the same non-zero status as a
+# name conflict, and can leave this process's labels on that name. Create
+# and start are separate so a missing sleep does not wait on our own PID.
 start_lock_container(){
   local name="$1" image id running start host pidns uid
+  local create_err start_err create_status start_status create_msg
   image=$(lock_image) || return 2
   start=$(proc_starttime $$ || true)
   host=$(lock_host)
   pidns=$(lock_pidns)
   uid=$(id -u)
-  if ! id=$(docker run -d --name "$name" --network none --pull never --restart no \
+  create_err=/tmp/artex-lock-create-$$-$name
+  create_status=0
+  id=$(docker create --name "$name" --network none --pull never --restart no \
       --label "artex.lock/pid=$$" \
       --label "artex.lock/start=$start" \
       --label "artex.lock/wall=$(date +%s)" \
@@ -113,15 +120,35 @@ start_lock_container(){
       --label "artex.lock/pidns=$pidns" \
       --label "artex.lock/uid=$uid" \
       --entrypoint sleep \
-      "$image" infinity 2>/dev/null); then
-    return 1
+      "$image" infinity 2>"$create_err") || create_status=$?
+  if [ "$create_status" -ne 0 ]; then
+    create_msg=$(cat "$create_err" 2>/dev/null || true)
+    rm -f "$create_err"
+    case "$create_msg" in
+      *"already in use"*) return 1 ;;
+    esac
+    printf '%s\n' "$create_msg" >&2
+    return 5
   fi
+  rm -f "$create_err"
   if [ -z "$id" ]; then
+    printf '%s\n' "docker create 没有返回容器 ID" >&2
+    return 5
+  fi
+  start_err=/tmp/artex-lock-start-$$-$name
+  start_status=0
+  docker start "$id" >/dev/null 2>"$start_err" || start_status=$?
+  if [ "$start_status" -ne 0 ]; then
+    docker rm -f "$id" >/dev/null 2>&1 || true
+    cat "$start_err" >&2
+    rm -f "$start_err"
     return 3
   fi
+  rm -f "$start_err"
   running=$(docker container inspect -f '{{.State.Running}}' "$id" 2>/dev/null || true)
   if [ "$running" != true ]; then
     docker rm -f "$id" >/dev/null 2>&1 || true
+    printf '%s\n' "锁容器创建后没有处于运行状态" >&2
     return 3
   fi
   printf '%s\n' "$id"
@@ -140,6 +167,9 @@ take_lock_container(){
   fi
   if [ "$status" -eq 2 ]; then
     die "无法准备更新锁的 PostgreSQL 镜像，已停止。确认 Compose 配置里的 postgres 镜像已在本机或可以拉取。"
+  fi
+  if [ "$status" -eq 3 ] || [ "$status" -eq 5 ]; then
+    die "更新锁容器无法启动，已停止。这不是其他更新正在占用锁。"
   fi
   die "锁容器没有保持运行，已停止。更新锁必须是正在运行的容器，否则 prune 会把它删掉。"
 }

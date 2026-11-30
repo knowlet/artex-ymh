@@ -52,8 +52,11 @@ install_docker(){
   # 重跑安装也可能遇到已有 pgdata；必须先验证，不能隐式升级数据库大版本。
   info "检查 PostgreSQL 数据目录与目标镜像的大版本…"
   bash scripts/check_postgres_version.sh
-  info "从源码构建 ARTEX 镜像…"
-  docker compose build artex
+  info "构建已启用的服务…"
+  # A local override may add a service that has build: and no image yet.
+  # Building only artex, then starting the project with --no-build, fails
+  # that service after PostgreSQL is already up.
+  docker compose build
   info "启动 PostgreSQL 并等待健康检查…"
   docker compose up -d --no-deps --wait --wait-timeout 120 postgres
   info "启动服务…"

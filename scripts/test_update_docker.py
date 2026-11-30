@@ -62,18 +62,19 @@ class DockerUpdateTests(unittest.TestCase):
             "    keys = ['id', 'artex.lock/pid', 'artex.lock/start', 'artex.lock/wall', 'artex.lock/host', 'artex.lock/pidns', 'artex.lock/uid']\n"
             "    return '|'.join(str(labels.get(key, '')) for key in keys)\n"
             "\n"
-            "def create_lock(name, labels, kind):\n"
+            "def create_lock(name, labels, kind, running=None):\n"
             "    path = net_root() / name\n"
             "    try:\n"
             "        path.mkdir()\n"
             "    except FileExistsError:\n"
+            "        sys.stderr.write('Error response from daemon: Conflict. The container name \"/%s\" is already in use by container \"existing\"\\n' % name)\n"
             "        sys.exit(1)\n"
             "    labels['id'] = labels.get('id') or uuid.uuid4().hex\n"
             "    labels['kind'] = kind\n"
-            "    labels['running'] = kind == 'container'\n"
+            "    labels['running'] = (kind == 'container') if running is None else running\n"
             "    (path / 'labels').write_text(json.dumps(labels))\n"
             "    sys.stdout.write(labels['id'] + '\\n')\n"
-            "    sys.exit(0)\n"
+            "    return labels['id']\n"
             "\n"
             "def find_lock(target):\n"
             "    if (net_root() / target).is_dir():\n"
@@ -153,24 +154,48 @@ class DockerUpdateTests(unittest.TestCase):
             "    if os.environ.get('TEST_PULL_FAIL') == '1':\n"
             "        sys.exit(1)\n"
             "    sys.exit(0)\n"
-            "if args[:1] == ['run']:\n"
+            "def lock_args(argv):\n"
             "    labels = {}\n"
             "    name = None\n"
             "    i = 1\n"
-            "    while i < len(args):\n"
-            "        if args[i] == '--name':\n"
-            "            name = args[i + 1]\n"
+            "    while i < len(argv):\n"
+            "        if argv[i] == '--name':\n"
+            "            name = argv[i + 1]\n"
             "            i += 2\n"
             "            continue\n"
-            "        if args[i] == '--label':\n"
-            "            key, value = args[i + 1].split('=', 1)\n"
+            "        if argv[i] == '--label':\n"
+            "            key, value = argv[i + 1].split('=', 1)\n"
             "            labels[key] = value\n"
             "            i += 2\n"
             "            continue\n"
             "        i += 1\n"
-            "    create_lock(name, labels, 'container')\n"
+            "    return name, labels\n"
+            "if args[:1] == ['create']:\n"
+            "    name, labels = lock_args(args)\n"
+            "    create_lock(name, labels, 'container', running=False)\n"
+            "    sys.exit(0)\n"
+            "if args[:1] == ['start']:\n"
+            "    target = find_lock(args[-1])\n"
+            "    if target is None:\n"
+            "        sys.stderr.write('No such container: %s\\n' % args[-1])\n"
+            "        sys.exit(1)\n"
+            "    if os.environ.get('TEST_START_FAIL') == '1':\n"
+            "        sys.stderr.write('Error response from daemon: failed to create shim task: OCI runtime create failed: executable file not found in $PATH: sleep\\n')\n"
+            "        sys.exit(127)\n"
+            "    labels = read_labels(target)\n"
+            "    labels['running'] = True\n"
+            "    write_labels(target, labels)\n"
+            "    sys.exit(0)\n"
+            "if args[:1] == ['run']:\n"
+            "    name, labels = lock_args(args)\n"
+            "    create_lock(name, labels, 'container', running=os.environ.get('TEST_START_FAIL') != '1')\n"
+            "    if os.environ.get('TEST_START_FAIL') == '1':\n"
+            "        sys.stderr.write('Error response from daemon: failed to create shim task: OCI runtime create failed: executable file not found in $PATH: sleep\\n')\n"
+            "        sys.exit(127)\n"
+            "    sys.exit(0)\n"
             "if args[:2] == ['network', 'create']:\n"
             "    create_lock(args[-1], {}, 'network')\n"
+            "    sys.exit(0)\n"
             "if args[:2] == ['network', 'prune']:\n"
             "    for path in list(net_root().iterdir()):\n"
             "        if path.is_dir() and read_labels(path.name).get('kind') == 'network':\n"
@@ -337,7 +362,7 @@ class DockerUpdateTests(unittest.TestCase):
                 ["compose", "version"],
                 ["info", "--format", "{{.ID}}"],
                 ["preflight"],
-                ["compose", "build", "artex"],
+                ["compose", "build"],
                 ["compose", "up", "-d", "--no-deps", "--wait", "--wait-timeout", "120", "postgres"],
                 ["compose", "up", "-d", "--no-build"],
             ],
@@ -1036,6 +1061,19 @@ class DockerUpdateTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("更新锁没有进程号", result.stderr)
         self.assertTrue(net.is_dir())
+        self.assertFalse(any(call[:2] == ["compose", "build"] for call in calls))
+
+    def test_lock_start_failure_is_not_self_contention(self):
+        env = self.env.copy()
+        env["TEST_START_FAIL"] = "1"
+        started = time.monotonic()
+        result, calls = self.run_script(env=env, timeout=8)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("executable file not found", result.stderr)
+        self.assertIn("无法启动", result.stderr)
+        self.assertNotIn("另一个更新正在构建", result.stdout + result.stderr)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertFalse(any(path.is_dir() for path in self.net_locks.iterdir()))
         self.assertFalse(any(call[:2] == ["compose", "build"] for call in calls))
 
     def test_dotenv_postgres_image_is_used_when_the_shell_is_unset(self):
