@@ -443,11 +443,10 @@ func TestTaskArchiveFailsWhenSkippedFIFOBecomesFileDuringLaterSibling(t *testing
 	}
 }
 
-// TestTaskArchiveCommitPreservesSkippedNameThatChanged replaces a skipped FIFO
-// after the package is written and before the archive row is committed. The
-// check fails and records an unverified journal. Startup recovery of a ready
-// archive must leave that tree in place, and rollback restores the replacement.
-func TestTaskArchiveCommitPreservesSkippedNameThatChanged(t *testing.T) {
+// TestTaskArchiveSealFailureRollsBackReplacement replaces a skipped FIFO after
+// the package is written and before the archive row is committed. The check
+// fails, the move journal stays readable, and rollback restores the replacement.
+func TestTaskArchiveSealFailureRollsBackReplacement(t *testing.T) {
 	dataDir := t.TempDir()
 	taskID := "42"
 	taskDir := filepath.Join(dataDir, "tasks", taskID)
@@ -493,17 +492,13 @@ func TestTaskArchiveCommitPreservesSkippedNameThatChanged(t *testing.T) {
 	if journal.Skips == nil || journal.Skips.Verified {
 		t.Fatalf("skip journal = %+v, want an unverified record", journal.Skips)
 	}
-	if err := recoverTaskArchiveStages(dataDir, readyArchiveLookup{}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := os.ReadFile(staged)
-	if err != nil || string(got) != "kept-after" {
-		t.Fatalf("staged replacement after recovery = %q, %v", got, err)
+	if len(journal.Moves) != 1 || !journal.Moves[0].HasID {
+		t.Fatalf("move journal = %+v, want the recorded workspace identity", journal.Moves)
 	}
 	if err := stage.rollback(); err != nil {
 		t.Fatal(err)
 	}
-	got, err = os.ReadFile(filepath.Join(taskDir, "a-victim.fifo"))
+	got, err := os.ReadFile(filepath.Join(taskDir, "a-victim.fifo"))
 	if err != nil || string(got) != "kept-after" {
 		t.Fatalf("restored replacement = %q, %v", got, err)
 	}
@@ -602,6 +597,64 @@ func TestTaskArchiveSkipFollowsRenamedParent(t *testing.T) {
 	}
 }
 
+// TestTaskArchiveRollbackRestoresRenamedSkippedParent renames the staged
+// workspace after a FIFO was skipped, then replaces that FIFO. Sealing fails,
+// and rollback has to find the renamed directory by its recorded identity
+// instead of deleting the stage when the original relative path is gone.
+func TestTaskArchiveRollbackRestoresRenamedSkippedParent(t *testing.T) {
+	dataDir := t.TempDir()
+	taskID := "42"
+	taskDir := filepath.Join(dataDir, "tasks", taskID)
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(taskDir, "a.fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "keep.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskArchiveFiles(dataDir, 1, taskID, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archivePath := taskArchivePath(dataDir, 1, taskID)
+	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: 7}
+	_, skips, err := writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(stage.payload, "files", "tasks", taskID)
+	renamed := filepath.Join(stage.payload, "files", "tasks", taskID+"-renamed")
+	if err := os.Rename(staged, renamed); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(renamed, "a.fifo")
+	if err := os.Remove(fifo); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fifo, []byte("replaced"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.sealSkips(skips); !errors.Is(err, errTaskArchiveTypeChanged) {
+		t.Fatalf("seal error = %v, want the skipped FIFO replaced by a file", err)
+	}
+	if err := stage.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(taskDir, "a.fifo"))
+	if err != nil || string(got) != "replaced" {
+		t.Fatalf("restored replacement = %q, %v", got, err)
+	}
+	got, err = os.ReadFile(filepath.Join(taskDir, "keep.txt"))
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("restored keep.txt = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(stage.root); !os.IsNotExist(err) {
+		t.Fatalf("stage after rollback err=%v", err)
+	}
+}
+
 func TestTaskArchiveSkipMissingParentIsNotUnchanged(t *testing.T) {
 	payload := t.TempDir()
 	dir := filepath.Join(payload, "dir")
@@ -626,7 +679,10 @@ func TestTaskArchiveSkipMissingParentIsNotUnchanged(t *testing.T) {
 	}
 }
 
-func TestTaskArchiveKeepsVerifiedSkipThroughCleanup(t *testing.T) {
+// TestTaskArchiveCommitRemovesVerifiedStage seals a skipped FIFO, then
+// replaces it. Commit still deletes the stage. The journal does not cover a
+// change made after the check succeeds.
+func TestTaskArchiveCommitRemovesVerifiedStage(t *testing.T) {
 	dataDir := t.TempDir()
 	taskID := "42"
 	taskDir := filepath.Join(dataDir, "tasks", taskID)
@@ -662,11 +718,10 @@ func TestTaskArchiveKeepsVerifiedSkipThroughCleanup(t *testing.T) {
 	if err := stage.commit(); err != nil {
 		t.Fatal(err)
 	}
-	if err := recoverTaskArchiveStages(dataDir, readyArchiveLookup{}); err != nil {
-		t.Fatal(err)
+	if _, err := os.Lstat(stage.root); !os.IsNotExist(err) {
+		t.Fatalf("verified stage still present: %v", err)
 	}
-	got, err := os.ReadFile(staged)
-	if err != nil || string(got) != "after-seal" {
-		t.Fatalf("replacement after commit and recovery = %q, %v", got, err)
+	if _, err := os.Lstat(staged); !os.IsNotExist(err) {
+		t.Fatalf("replacement survived commit: %v", err)
 	}
 }

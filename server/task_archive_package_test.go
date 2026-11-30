@@ -186,6 +186,11 @@ func TestTaskArchiveStageJournalRollsBackInterruptedMoves(t *testing.T) {
 	if len(journal.Moves) != 2 {
 		t.Fatalf("journal moves=%d, want 2", len(journal.Moves))
 	}
+	for _, move := range journal.Moves {
+		if !move.HasID || move.Ino == 0 {
+			t.Fatalf("move %+v has no file identity", move)
+		}
+	}
 	recovered := &taskArchiveFileStage{root: stage.root, payload: stage.payload, journal: journal}
 	if err := recovered.rollback(); err != nil {
 		t.Fatal(err)
@@ -194,6 +199,168 @@ func TestTaskArchiveStageJournalRollsBackInterruptedMoves(t *testing.T) {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("interrupted archive did not restore %s: %v", path, err)
 		}
+	}
+}
+
+func TestTaskArchiveRollbackFindsRenamedRoot(t *testing.T) {
+	dataDir := t.TempDir()
+	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(stage.payload, "files", "tasks", "42")
+	renamed := filepath.Join(stage.payload, "renamed-task")
+	if err := os.Rename(staged, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(renamed, "evidence.txt"), []byte("replaced"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(taskFile)
+	if err != nil || string(got) != "replaced" {
+		t.Fatalf("restored evidence = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(stage.root); !os.IsNotExist(err) {
+		t.Fatalf("stage after rollback err=%v", err)
+	}
+}
+
+func TestTaskArchiveRollbackKeepsStageWhenRootIsGone(t *testing.T) {
+	dataDir := t.TempDir()
+	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(stage.payload, "files", "tasks", "42")
+	outside := filepath.Join(t.TempDir(), "42")
+	if err := os.Rename(staged, outside); err != nil {
+		t.Fatal(err)
+	}
+	err = stage.rollback()
+	if err == nil {
+		t.Fatal("missing moved root was treated as success")
+	}
+	if _, statErr := os.Lstat(stage.root); statErr != nil {
+		t.Fatalf("stage was removed after an unaccounted move: %v", statErr)
+	}
+	got, readErr := os.ReadFile(filepath.Join(outside, "evidence.txt"))
+	if readErr != nil || string(got) != "evidence" {
+		t.Fatalf("root outside the stage = %q, %v", got, readErr)
+	}
+	if _, statErr := os.Lstat(taskFile); !os.IsNotExist(statErr) {
+		t.Fatalf("original workspace reappeared: %v", statErr)
+	}
+}
+
+func TestTaskArchiveResumeRestoresRenamedRoot(t *testing.T) {
+	dataDir := t.TempDir()
+	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(stage.payload, "files", "tasks", "42")
+	if err := os.Rename(staged, filepath.Join(stage.payload, "renamed-task")); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(resumed.payload, "files", "tasks", "42", "evidence.txt"))
+	if err != nil || string(got) != "evidence" {
+		t.Fatalf("restaged evidence = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(resumed.payload, "renamed-task")); !os.IsNotExist(err) {
+		t.Fatalf("renamed root survived resume: %v", err)
+	}
+	if _, err := os.Lstat(taskFile); !os.IsNotExist(err) {
+		t.Fatalf("source still present after restaging: %v", err)
+	}
+}
+
+func TestTaskArchiveResumeKeepsStageWhenRootIsGone(t *testing.T) {
+	dataDir := t.TempDir()
+	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "42")
+	if err := os.Rename(filepath.Join(stage.payload, "files", "tasks", "42"), outside); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageTaskArchiveFiles(dataDir, 9, "42", 73); err == nil {
+		t.Fatal("resume packaged a stage whose moved root is gone")
+	}
+	if _, err := os.Lstat(stage.root); err != nil {
+		t.Fatalf("stage was removed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(outside, "evidence.txt"))
+	if err != nil || string(got) != "evidence" {
+		t.Fatalf("root outside the stage = %q, %v", got, err)
+	}
+}
+
+func TestRecoverUncommittedArchiveRollsBack(t *testing.T) {
+	dataDir := t.TempDir()
+	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageTaskArchiveFiles(dataDir, 9, "42", 73); err != nil {
+		t.Fatal(err)
+	}
+	partial := filepath.Join(dataDir, "partial.tar.zst")
+	if err := os.WriteFile(partial, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lookup := archiveLookupFunc(func(int64) (*pgdb.TaskArchive, error) {
+		return &pgdb.TaskArchive{State: pgdb.ArchiveFailed, ArchivePath: partial}, nil
+	})
+	if err := recoverTaskArchiveStages(dataDir, lookup); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(taskFile); err != nil {
+		t.Fatalf("uncommitted archive did not restore the workspace: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(taskArchiveRoot(dataDir), ".staging", "9")); !os.IsNotExist(err) {
+		t.Fatalf("rolled-back stage err=%v", err)
+	}
+	if _, err := os.Lstat(partial); !os.IsNotExist(err) {
+		t.Fatalf("partial package err=%v", err)
 	}
 }
 
@@ -380,41 +547,77 @@ func (readyArchiveLookup) GetTaskArchive(int64) (*pgdb.TaskArchive, error) {
 	return &pgdb.TaskArchive{State: pgdb.ArchiveReady}, nil
 }
 
-func TestRecoverTaskArchiveStageHonorsSkipJournal(t *testing.T) {
+type archiveLookupFunc func(id int64) (*pgdb.TaskArchive, error)
+
+func (f archiveLookupFunc) GetTaskArchive(id int64) (*pgdb.TaskArchive, error) {
+	return f(id)
+}
+
+func TestRecoverCommittedArchiveStageIsRemoved(t *testing.T) {
 	cases := []struct {
-		name  string
-		skips *archiveSkipJournal
-		keep  bool
+		name    string
+		archive *pgdb.TaskArchive
+		skips   *archiveSkipJournal
 	}{
-		{name: "missing", keep: true},
-		{name: "unverified", skips: &archiveSkipJournal{Entries: []archiveSkipRecord{{Name: "a.fifo"}}}, keep: true},
-		{name: "verified-skipped", skips: &archiveSkipJournal{Verified: true, Entries: []archiveSkipRecord{{Name: "a.fifo", Kind: 1}}}, keep: true},
-		{name: "verified-empty", skips: &archiveSkipJournal{Verified: true}, keep: false},
+		{name: "ready-missing-skips", archive: &pgdb.TaskArchive{State: pgdb.ArchiveReady}},
+		{name: "ready-unverified", archive: &pgdb.TaskArchive{State: pgdb.ArchiveReady}, skips: &archiveSkipJournal{Entries: []archiveSkipRecord{{Name: "a.fifo"}}}},
+		{name: "ready-verified-skipped", archive: &pgdb.TaskArchive{State: pgdb.ArchiveReady}, skips: &archiveSkipJournal{Verified: true, Entries: []archiveSkipRecord{{Name: "a.fifo", Kind: 1}}}},
+		{name: "ready-verified-empty", archive: &pgdb.TaskArchive{State: pgdb.ArchiveReady}, skips: &archiveSkipJournal{Verified: true}},
+		{name: "restore-queued", archive: &pgdb.TaskArchive{State: pgdb.RestoreQueued, ArchivePath: "package-path"}},
+		{name: "row-gone", archive: nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dataDir := t.TempDir()
 			root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "7")
-			kept := filepath.Join(root, "payload", "only-copy.txt")
-			if err := os.MkdirAll(filepath.Dir(kept), 0o700); err != nil {
+			staged := filepath.Join(root, "payload", "files", "tasks", "42", "only-copy.txt")
+			if err := os.MkdirAll(filepath.Dir(staged), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(kept, []byte("only"), 0o600); err != nil {
+			if err := os.WriteFile(staged, []byte("staged"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			journal := archiveStageJournal{ArchiveID: 7, TaskID: "42", Skips: tc.skips}
+			hot := filepath.Join(dataDir, "tasks", "42", "only-copy.txt")
+			if err := os.MkdirAll(filepath.Dir(hot), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(hot, []byte("restored"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			packagePath := filepath.Join(dataDir, "package.tar.zst")
+			if err := os.WriteFile(packagePath, []byte("package"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			archive := tc.archive
+			if archive != nil && archive.ArchivePath == "package-path" {
+				copied := *archive
+				copied.ArchivePath = packagePath
+				archive = &copied
+			}
+			journal := archiveStageJournal{
+				ArchiveID: 7,
+				TaskID:    "42",
+				Moves: []archiveFileMove{{
+					Source: hot, Relative: filepath.Join("files", "tasks", "42"), HasID: true, Dev: 1, Ino: 1,
+				}},
+				Skips: tc.skips,
+			}
 			if err := writeArchiveJournal(filepath.Join(root, "journal.json"), journal); err != nil {
 				t.Fatal(err)
 			}
-			if err := recoverTaskArchiveStages(dataDir, readyArchiveLookup{}); err != nil {
+			lookup := archiveLookupFunc(func(int64) (*pgdb.TaskArchive, error) { return archive, nil })
+			if err := recoverTaskArchiveStages(dataDir, lookup); err != nil {
 				t.Fatal(err)
 			}
-			_, err := os.Lstat(kept)
-			if tc.keep && err != nil {
-				t.Fatalf("stage file: %v", err)
+			if _, err := os.Lstat(root); !os.IsNotExist(err) {
+				t.Fatalf("committed stage err=%v", err)
 			}
-			if !tc.keep && !os.IsNotExist(err) {
-				t.Fatalf("verified empty stage file err=%v", err)
+			got, err := os.ReadFile(hot)
+			if err != nil || string(got) != "restored" {
+				t.Fatalf("workspace after recovery = %q, %v", got, err)
+			}
+			if _, err := os.Lstat(packagePath); err != nil {
+				t.Fatalf("package after recovery: %v", err)
 			}
 		})
 	}

@@ -29,16 +29,33 @@ const (
 type archiveFileMove struct {
 	Source   string `json:"source"`
 	Relative string `json:"relative"`
+	// Dev and Ino identify the moved root. On Unix they are the device and
+	// inode. On Windows Dev is the volume serial and Ino is the file index.
+	// HasID is false only where the platform cannot read an identity.
+	Dev   uint64 `json:"dev,omitempty"`
+	Ino   uint64 `json:"ino,omitempty"`
+	HasID bool   `json:"has_id,omitempty"`
 }
+
+// archiveFileID is the identity stored on an archiveFileMove.
+type archiveFileID struct {
+	Dev uint64
+	Ino uint64
+}
+
+// errArchiveIdentityUnsupported is returned where a platform cannot read a
+// file identity. Rollback then refuses to treat a missing staged path as
+// success, because it cannot search for the renamed root.
+var errArchiveIdentityUnsupported = errors.New("task archive file identity is not available")
 
 type archiveStageJournal struct {
 	ArchiveID int64             `json:"archive_id"`
 	TaskID    string            `json:"task_id"`
 	Moves     []archiveFileMove `json:"moves"`
-	// Skips is written before the archive row is committed. Nil means this
-	// stage never finished the skip check. Recovery must not delete that
-	// stage once the row is ready: an earlier process may have left it in
-	// place because a skipped name could not be shown to be unchanged.
+	// Skips records the names left out of the package. It is written before
+	// the archive row is committed. The stage is not kept because of it: a
+	// failed check rolls the workspace back, and a committed archive deletes
+	// the stage.
 	Skips *archiveSkipJournal `json:"skips,omitempty"`
 }
 
@@ -66,24 +83,57 @@ type taskArchiveRestoreFiles struct {
 	done      bool
 }
 
+// writeArchiveJournal publishes value by renaming a complete temporary file
+// over path. The destination is never opened with O_TRUNC: a crash while the
+// temporary file is being written leaves the previous journal readable.
 func writeArchiveJournal(path string, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, archiveFileMode)
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(raw); err != nil {
-		_ = file.Close()
+	tmpName := tmp.Name()
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	return file.Close()
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	published = true
+	return syncArchiveDir(dir)
+}
+
+func notedArchiveMove(source, relative string) (archiveFileMove, error) {
+	move := archiveFileMove{Source: source, Relative: relative}
+	id, err := captureArchiveFileID(source)
+	if err != nil {
+		if errors.Is(err, errArchiveIdentityUnsupported) {
+			return move, nil
+		}
+		return archiveFileMove{}, err
+	}
+	move.Dev = id.Dev
+	move.Ino = id.Ino
+	move.HasID = true
+	return move, nil
 }
 
 func taskArchiveRoot(dataDir string) string {
@@ -102,18 +152,15 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 		if err := json.Unmarshal(raw, &stage.journal); err != nil {
 			return nil, fmt.Errorf("read task archive staging journal: %w", err)
 		}
-		// The journal is written before the first rename, so its presence does not mean
-		// the payload is complete: a previous round may have failed mid-loop with a
-		// rollback that itself errored, which leaves the root in place. Replay the moves
-		// rather than packaging a payload that is missing transcripts or workspace files.
-		if err := os.MkdirAll(filepath.Join(stage.payload, "files"), archiveDirMode); err != nil {
+		// A previous attempt left this stage. Put every recorded root back
+		// before staging again. Replaying the renames would treat a root
+		// that was renamed inside the stage as already gone, and the next
+		// commit would delete it. A root that cannot be found stays on disk
+		// and this attempt fails.
+		if err := stage.rollback(); err != nil {
 			return nil, err
 		}
-		if err := stage.applyMoves(); err != nil {
-			_ = stage.rollback()
-			return nil, err
-		}
-		return stage, nil
+		stage = &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload")}
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -124,7 +171,11 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	targets := []archiveFileMove{}
 	taskDir := filepath.Join(dataDir, "tasks", taskID)
 	if _, err := os.Lstat(taskDir); err == nil {
-		targets = append(targets, archiveFileMove{Source: taskDir, Relative: filepath.Join("files", "tasks", taskID)})
+		move, err := notedArchiveMove(taskDir, filepath.Join("files", "tasks", taskID))
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, move)
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -139,9 +190,11 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 		if !strings.HasPrefix(name, prefix) || (!entry.IsDir() && !strings.HasSuffix(name, ".jsonl")) {
 			continue
 		}
-		targets = append(targets, archiveFileMove{
-			Source: filepath.Join(transcriptDir, name), Relative: filepath.Join("files", "transcripts", name),
-		})
+		move, err := notedArchiveMove(filepath.Join(transcriptDir, name), filepath.Join("files", "transcripts", name))
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, move)
 	}
 	// Persist the complete plan before the first rename. Recovery can therefore
 	// roll back any prefix of the moves after an abrupt process termination.
@@ -193,25 +246,21 @@ func (s *taskArchiveFileStage) rollback() error {
 	var errs []error
 	for i := len(s.journal.Moves) - 1; i >= 0; i-- {
 		move := s.journal.Moves[i]
-		staged := filepath.Join(s.payload, move.Relative)
-		if _, err := os.Lstat(staged); os.IsNotExist(err) {
-			continue
-		} else if err != nil {
+		staged, err := s.locateMove(move)
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if _, err := os.Lstat(move.Source); err == nil {
-			errs = append(errs, fmt.Errorf("archive rollback destination exists: %s", move.Source))
-			continue
-		} else if !os.IsNotExist(err) {
-			errs = append(errs, err)
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(move.Source), 0o755); err != nil {
-			errs = append(errs, err)
+		if staged == "" {
+			accounted, accErr := moveAccountedAtSource(move)
+			if accErr != nil {
+				errs = append(errs, accErr)
+			} else if !accounted {
+				errs = append(errs, fmt.Errorf("archive rollback cannot find %s", move.Relative))
+			}
 			continue
 		}
-		if err := os.Rename(staged, move.Source); err != nil {
+		if err := restoreMovedRoot(move, staged); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -224,19 +273,85 @@ func (s *taskArchiveFileStage) rollback() error {
 	return errors.Join(errs...)
 }
 
+// locateMove returns the staged path of move. A recorded identity that is not
+// at the expected path is searched for under the stage. An empty path means
+// the root is not in the stage; the caller must not treat that as success
+// unless the original source still has the identity.
+func (s *taskArchiveFileStage) locateMove(move archiveFileMove) (string, error) {
+	staged := filepath.Join(s.payload, move.Relative)
+	if !move.HasID {
+		if _, err := os.Lstat(staged); err == nil {
+			return staged, nil
+		} else if os.IsNotExist(err) {
+			return "", nil
+		} else {
+			return "", err
+		}
+	}
+	id := archiveFileID{Dev: move.Dev, Ino: move.Ino}
+	ok, err := archivePathHasID(staged, id)
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if ok {
+		return staged, nil
+	}
+	match, n, err := findArchiveFileID(s.root, id)
+	if err != nil {
+		return "", err
+	}
+	if n > 1 {
+		return "", fmt.Errorf("archive rollback identity for %s is not unique", move.Relative)
+	}
+	if n == 1 {
+		return match, nil
+	}
+	return "", nil
+}
+
+func moveAccountedAtSource(move archiveFileMove) (bool, error) {
+	if move.HasID {
+		ok, err := archivePathHasID(move.Source, archiveFileID{Dev: move.Dev, Ino: move.Ino})
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return ok, err
+	}
+	// No identity was recorded. A source that is still present means the
+	// rename never happened. A source that is also absent cannot be told
+	// from a root renamed inside the stage, so it is not accounted for.
+	if _, err := os.Lstat(move.Source); err == nil {
+		return true, nil
+	} else if os.IsNotExist(err) {
+		return false, nil
+	} else {
+		return false, err
+	}
+}
+
+func restoreMovedRoot(move archiveFileMove, staged string) error {
+	if move.HasID {
+		ok, err := archivePathHasID(move.Source, archiveFileID{Dev: move.Dev, Ino: move.Ino})
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if ok {
+			return nil
+		}
+	}
+	if _, err := os.Lstat(move.Source); err == nil {
+		return fmt.Errorf("archive rollback destination exists: %s", move.Source)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(move.Source), 0o755); err != nil {
+		return err
+	}
+	return os.Rename(staged, move.Source)
+}
+
 func (s *taskArchiveFileStage) commit() error {
 	if s == nil || s.done {
-		return nil
-	}
-	// A skipped name is not in the package. RemoveAll walks the live tree and
-	// deletes whatever is there now, including a replacement made after the
-	// last check. Only a verified journal with no skipped names is removed.
-	if !archiveSkipJournalAllowsDelete(s.journal.Skips) {
-		if s.journal.Skips == nil || !s.journal.Skips.Verified {
-			return errTaskArchiveSkipUnverified
-		}
-		s.done = true
-		log.Printf("[task-archive] 暂存目录保留未归档的特殊文件：%s", s.root)
 		return nil
 	}
 	s.done = true
@@ -245,8 +360,10 @@ func (s *taskArchiveFileStage) commit() error {
 
 // sealSkips checks every skipped name against the parent directory recorded
 // for it, then writes that result into the stage journal. The caller does
-// this before the archive row is committed. A failed check is recorded as
-// not verified so a later startup does not remove the tree.
+// this before the archive row is committed. A failed check returns an error
+// so staging rolls back and the row is not committed. The journal is replaced
+// by a rename, including when the check fails, so a crash cannot leave a
+// truncated move list.
 func (s *taskArchiveFileStage) sealSkips(skips *archiveSkipJournal) error {
 	if s == nil {
 		return errors.New("nil task archive stage")
@@ -255,18 +372,19 @@ func (s *taskArchiveFileStage) sealSkips(skips *archiveSkipJournal) error {
 	if skips != nil {
 		sealed.Entries = append([]archiveSkipRecord(nil), skips.Entries...)
 	}
-	if err := verifyArchiveSkipJournal(s.payload, sealed); err != nil {
-		sealed.Verified = false
-		s.journal.Skips = sealed
-		_ = writeArchiveJournal(filepath.Join(s.root, "journal.json"), s.journal)
-		return err
-	}
-	sealed.Verified = true
+	verifyErr := verifyArchiveSkipJournal(s.payload, sealed)
+	sealed.Verified = verifyErr == nil
 	s.journal.Skips = sealed
-	if err := writeArchiveJournal(filepath.Join(s.root, "journal.json"), s.journal); err != nil {
+	writeErr := writeArchiveJournal(filepath.Join(s.root, "journal.json"), s.journal)
+	if verifyErr != nil {
 		sealed.Verified = false
 		s.journal.Skips = sealed
-		return err
+		return errors.Join(verifyErr, writeErr)
+	}
+	if writeErr != nil {
+		sealed.Verified = false
+		s.journal.Skips = sealed
+		return writeErr
 	}
 	return nil
 }
@@ -476,15 +594,11 @@ func recoverTaskArchiveStages(dataDir string, pg taskArchiveLookup) error {
 			errs = append(errs, getErr)
 			continue
 		}
-		if archive != nil && archive.State == pgdb.ArchiveReady {
-			// A ready archive whose skip journal is missing, unverified, or
-			// lists a name is kept. The package does not contain that name,
-			// and deleting the stage is the only remaining copy's removal.
-			// A verified journal with no entries has nothing left out.
-			if !archiveSkipJournalAllowsDelete(journal.Skips) {
-				log.Printf("[task-archive] 启动恢复保留未验证或含未归档特殊文件的暂存目录：%s", root)
-				continue
-			}
+		// A committed archive, or a row removed after restore or delete, has
+		// already left the package or the restored workspace as the copy that
+		// matters. Deleting the stage does not roll those files back and does
+		// not remove the package a queued restore still needs.
+		if archive == nil || taskArchiveStageCommitted(archive.State) {
 			if err := os.RemoveAll(root); err != nil {
 				errs = append(errs, err)
 			}
@@ -494,11 +608,24 @@ func recoverTaskArchiveStages(dataDir string, pg taskArchiveLookup) error {
 		if err := stage.rollback(); err != nil {
 			errs = append(errs, err)
 		}
-		if archive != nil && archive.ArchivePath != "" {
+		if archive.ArchivePath != "" {
 			_ = os.Remove(archive.ArchivePath)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// taskArchiveStageCommitted reports whether the archive row already has a
+// package that is the source of truth. An interrupted archive is not in one
+// of these states, and its stage is rolled back instead of deleted.
+func taskArchiveStageCommitted(state string) bool {
+	switch state {
+	case pgdb.ArchiveReady, pgdb.RestoreQueued, pgdb.Restoring, pgdb.RestoreFailed,
+		pgdb.DeleteQueued, pgdb.Deleting, pgdb.DeleteFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {

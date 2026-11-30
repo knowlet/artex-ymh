@@ -213,10 +213,9 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		}()
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_database", 78)
-	// Persist the skipped names before the archive row is committed. A failed
-	// check returns here, so the workspace is restored and the row stays
-	// uncommitted. Startup recovery then also refuses to delete a stage whose
-	// journal was not verified.
+	// Check recorded skips before the archive row is committed. A type change,
+	// or a parent or name that cannot be checked, returns here. The deferred
+	// rollback restores the workspace and the row stays uncommitted.
 	if err := fileStage.sealSkips(skips); err != nil {
 		return err
 	}

@@ -43,6 +43,7 @@ func TestArchiveBothDirInfoCarriesReparseTag(t *testing.T) {
 	binary.LittleEndian.PutUint32(buf[int(unsafe.Offsetof(archiveBothDirInfoLayout{}.FileAttributes)):], 0x400)
 	binary.LittleEndian.PutUint32(buf[int(unsafe.Offsetof(archiveBothDirInfoLayout{}.FileNameLength)):], uint32(len(units)*2))
 	binary.LittleEndian.PutUint32(buf[int(unsafe.Offsetof(archiveBothDirInfoLayout{}.EaSize)):], archiveReparseTagCloud)
+	binary.LittleEndian.PutUint64(buf[int(unsafe.Offsetof(archiveBothDirInfoLayout{}.FileID)):], 0x1122334455667788)
 	for i, u := range units {
 		binary.LittleEndian.PutUint16(buf[nameOff+i*2:], u)
 	}
@@ -50,7 +51,7 @@ func TestArchiveBothDirInfoCarriesReparseTag(t *testing.T) {
 	if !ok {
 		t.Fatal("entry did not parse")
 	}
-	if ent.name != name || ent.attr != 0x400 || ent.ea != archiveReparseTagCloud {
+	if ent.name != name || ent.attr != 0x400 || ent.ea != archiveReparseTagCloud || ent.fileID != 0x1122334455667788 {
 		t.Fatalf("entry = %+v", ent)
 	}
 	if _, ok := archiveBothDirEntryAt(buf[:nameOff-1], 0); ok {
@@ -58,17 +59,21 @@ func TestArchiveBothDirInfoCarriesReparseTag(t *testing.T) {
 	}
 }
 
-func TestArchiveSkipJournalDeleteRule(t *testing.T) {
-	if archiveSkipJournalAllowsDelete(nil) {
-		t.Fatal("missing skip journal allows delete")
+func TestArchiveSkipIndexIsByParent(t *testing.T) {
+	entries := []archiveSkipRecord{
+		{ParentDev: 1, ParentIno: 2, Name: "a"},
+		{ParentDev: 1, ParentIno: 3, Name: "b"},
+		{ParentDev: 1, ParentIno: 2, Name: "c"},
 	}
-	if archiveSkipJournalAllowsDelete(&archiveSkipJournal{}) {
-		t.Fatal("unverified journal allows delete")
+	index := indexArchiveSkips(entries)
+	got := index[archiveParentKey{dev: 1, ino: 2}]
+	if len(got) != 2 || entries[got[0]].Name != "a" || entries[got[1]].Name != "c" {
+		t.Fatalf("parent 1:2 indexes = %v", got)
 	}
-	if archiveSkipJournalAllowsDelete(&archiveSkipJournal{Verified: true, Entries: []archiveSkipRecord{{Name: "a"}}}) {
-		t.Fatal("verified skipped name allows delete")
+	if len(index[archiveParentKey{dev: 1, ino: 3}]) != 1 || entries[index[archiveParentKey{dev: 1, ino: 3}][0]].Name != "b" {
+		t.Fatal("parent 1:3 was not indexed")
 	}
-	if !archiveSkipJournalAllowsDelete(&archiveSkipJournal{Verified: true}) {
-		t.Fatal("verified empty journal does not allow delete")
+	if indexArchiveSkips(nil) != nil {
+		t.Fatal("empty skip list built an index")
 	}
 }

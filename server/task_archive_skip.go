@@ -24,22 +24,57 @@ type archiveSkipRecord struct {
 	HasReparse bool   `json:"has_reparse,omitempty"`
 }
 
-// archiveSkipJournal is stored on the stage before the archive row is
-// committed. Verified is true only after every entry was checked against the
-// directory that still has that parent identity. A missing journal, or
-// Verified false, has not passed that check.
+// archiveSkipJournal is the set of names left out of one archive. Verified is
+// true only after every entry was checked against the directory that still
+// has that parent identity. The check runs before the archive row is
+// committed. It does not keep the stage afterwards: a failed check rolls the
+// stage back, and a successful commit deletes it.
+//
+// byParent indexes Entries by parent identity. It is rebuilt when entries are
+// copied into the stage journal, and it is not serialized.
 type archiveSkipJournal struct {
 	Verified bool                `json:"verified"`
 	Entries  []archiveSkipRecord `json:"entries,omitempty"`
+	byParent map[archiveParentKey][]int
 }
 
-// archiveSkipJournalAllowsDelete reports whether the staged tree has no
-// skipped name and the check completed. Any other journal is kept: a check
-// that failed, a check that never ran, or a name that was left out of the
-// archive. Removing those trees deletes a replacement that the check cannot
-// still prove is unchanged.
-func archiveSkipJournalAllowsDelete(j *archiveSkipJournal) bool {
-	return j != nil && j.Verified && len(j.Entries) == 0
+// archiveParentKey is the parent directory's device and inode, or on Windows
+// its volume serial and file index.
+type archiveParentKey struct {
+	dev uint64
+	ino uint64
+}
+
+func (j *archiveSkipJournal) add(rec archiveSkipRecord) {
+	index := len(j.Entries)
+	j.Entries = append(j.Entries, rec)
+	if j.byParent == nil {
+		j.byParent = make(map[archiveParentKey][]int)
+	}
+	key := archiveParentKey{dev: rec.ParentDev, ino: rec.ParentIno}
+	j.byParent[key] = append(j.byParent[key], index)
+}
+
+func (j *archiveSkipJournal) parentIndexes(dev, ino uint64) []int {
+	if j == nil || j.byParent == nil {
+		return nil
+	}
+	return j.byParent[archiveParentKey{dev: dev, ino: ino}]
+}
+
+// indexArchiveSkips groups entry positions by parent identity. Verification
+// walks the tree once and looks up only the names recorded for the directory
+// it is in.
+func indexArchiveSkips(entries []archiveSkipRecord) map[archiveParentKey][]int {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make(map[archiveParentKey][]int, len(entries))
+	for i := range entries {
+		key := archiveParentKey{dev: entries[i].ParentDev, ino: entries[i].ParentIno}
+		out[key] = append(out[key], i)
+	}
+	return out
 }
 
 func skipNameOK(name string) bool {
@@ -93,10 +128,11 @@ type archiveBothDirInfoLayout struct {
 }
 
 type archiveBothDirEntry struct {
-	next int
-	attr uint32
-	ea   uint32
-	name string
+	next   int
+	attr   uint32
+	ea     uint32
+	fileID uint64
+	name   string
 }
 
 func archiveBothDirEntryAt(buf []byte, offset int) (archiveBothDirEntry, bool) {
@@ -104,7 +140,8 @@ func archiveBothDirEntryAt(buf []byte, offset int) (archiveBothDirEntry, bool) {
 	attrOff := int(unsafe.Offsetof(archiveBothDirInfoLayout{}.FileAttributes))
 	lenOff := int(unsafe.Offsetof(archiveBothDirInfoLayout{}.FileNameLength))
 	eaOff := int(unsafe.Offsetof(archiveBothDirInfoLayout{}.EaSize))
-	if offset < 0 || len(buf) < offset+nameOff {
+	idOff := int(unsafe.Offsetof(archiveBothDirInfoLayout{}.FileID))
+	if offset < 0 || idOff < 0 || idOff+8 > nameOff || len(buf) < offset+nameOff {
 		return archiveBothDirEntry{}, false
 	}
 	b := buf[offset:]
@@ -119,9 +156,10 @@ func archiveBothDirEntryAt(buf []byte, offset int) (archiveBothDirEntry, bool) {
 		units[i] = binary.LittleEndian.Uint16(raw[i*2:])
 	}
 	return archiveBothDirEntry{
-		next: next,
-		attr: binary.LittleEndian.Uint32(b[attrOff : attrOff+4]),
-		ea:   binary.LittleEndian.Uint32(b[eaOff : eaOff+4]),
-		name: string(utf16.Decode(units)),
+		next:   next,
+		attr:   binary.LittleEndian.Uint32(b[attrOff : attrOff+4]),
+		ea:     binary.LittleEndian.Uint32(b[eaOff : eaOff+4]),
+		fileID: binary.LittleEndian.Uint64(b[idOff : idOff+8]),
+		name:   string(utf16.Decode(units)),
 	}, true
 }

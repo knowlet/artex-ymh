@@ -37,7 +37,7 @@ func addUnixSkip(dirfd int, name, path string, st *unix.Stat_t, skips *archiveSk
 	if err := fstatNoIntr(dirfd, &parent); err != nil {
 		return &os.PathError{Op: "fstat", Path: path, Err: err}
 	}
-	skips.Entries = append(skips.Entries, archiveSkipRecord{
+	skips.add(archiveSkipRecord{
 		ParentDev: uint64(parent.Dev),
 		ParentIno: uint64(parent.Ino),
 		Name:      name,
@@ -78,11 +78,8 @@ func recheckSkipEntries(dirfd int, skips *archiveSkipJournal) error {
 		return &os.PathError{Op: "fstat", Path: ".", Err: errTaskArchiveSkipUnverified}
 	}
 	dev, ino := uint64(parent.Dev), uint64(parent.Ino)
-	for _, rec := range skips.Entries {
-		if rec.ParentDev != dev || rec.ParentIno != ino {
-			continue
-		}
-		if err := matchUnixSkip(dirfd, rec); err != nil {
+	for _, index := range skips.parentIndexes(dev, ino) {
+		if err := matchUnixSkip(dirfd, skips.Entries[index]); err != nil {
 			return err
 		}
 	}
@@ -117,7 +114,8 @@ func verifyArchiveSkipJournal(root string, skips *archiveSkipJournal) error {
 	}
 	defer unix.Close(fd)
 	found := make([]bool, len(skips.Entries))
-	if err := verifyUnixSkipDir(fd, skips.Entries, found); err != nil {
+	index := indexArchiveSkips(skips.Entries)
+	if err := verifyUnixSkipDir(fd, skips.Entries, index, found); err != nil {
 		return err
 	}
 	for i, ok := range found {
@@ -128,17 +126,14 @@ func verifyArchiveSkipJournal(root string, skips *archiveSkipJournal) error {
 	return nil
 }
 
-func verifyUnixSkipDir(dirfd int, entries []archiveSkipRecord, found []bool) error {
+func verifyUnixSkipDir(dirfd int, entries []archiveSkipRecord, index map[archiveParentKey][]int, found []bool) error {
 	var parent unix.Stat_t
 	if err := fstatNoIntr(dirfd, &parent); err != nil {
 		return &os.PathError{Op: "fstat", Path: ".", Err: errTaskArchiveSkipUnverified}
 	}
 	dev, ino := uint64(parent.Dev), uint64(parent.Ino)
-	for i, rec := range entries {
-		if rec.ParentDev != dev || rec.ParentIno != ino {
-			continue
-		}
-		if err := matchUnixSkip(dirfd, rec); err != nil {
+	for _, i := range index[archiveParentKey{dev: dev, ino: ino}] {
+		if err := matchUnixSkip(dirfd, entries[i]); err != nil {
 			return err
 		}
 		found[i] = true
@@ -162,7 +157,7 @@ func verifyUnixSkipDir(dirfd int, entries []archiveSkipRecord, found []bool) err
 			}
 			return &os.PathError{Op: "openat", Path: name, Err: errTaskArchiveSkipUnverified}
 		}
-		err = verifyUnixSkipDir(child, entries, found)
+		err = verifyUnixSkipDir(child, entries, index, found)
 		_ = unix.Close(child)
 		if err != nil {
 			return err

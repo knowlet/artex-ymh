@@ -50,6 +50,21 @@ func lookupArchiveFresh(path string) (archiveFreshStat, error) {
 	return platformArchiveReparse(path)
 }
 
+// classifyReparseTag is the skip decision for one reparse tag. A symlink or
+// junction is left out, an AF_UNIX tag is a filesystem socket and is left
+// out, and any other tag fails the archive. The caller records this tag,
+// not a later lookup.
+func classifyReparseTag(path string, tag uint32) (archiveWalkAction, error) {
+	switch tag {
+	case archiveReparseTagSymlink, archiveReparseTagMountPoint:
+		return archiveWalkSkipSymlink, nil
+	case archiveReparseTagAFUnix:
+		return archiveWalkSkipSpecial, nil
+	default:
+		return 0, &os.PathError{Op: "open", Path: path, Err: errTaskArchiveReparsePoint}
+	}
+}
+
 // archiveReparseError returns errTaskArchiveSkipSymlink for a symlink or
 // junction, errTaskArchiveSkipSpecial for an AF_UNIX socket, and
 // errTaskArchiveReparsePoint for any other reparse tag. It returns nil when
@@ -62,14 +77,14 @@ func archiveReparseError(path string) error {
 	if !st.isReparse {
 		return nil
 	}
-	switch st.tag {
-	case archiveReparseTagSymlink, archiveReparseTagMountPoint:
-		return errTaskArchiveSkipSymlink
-	case archiveReparseTagAFUnix:
-		return errTaskArchiveSkipSpecial
-	default:
-		return &os.PathError{Op: "open", Path: path, Err: errTaskArchiveReparsePoint}
+	action, err := classifyReparseTag(path, st.tag)
+	if err != nil {
+		return err
 	}
+	if action == archiveWalkSkipSymlink {
+		return errTaskArchiveSkipSymlink
+	}
+	return errTaskArchiveSkipSpecial
 }
 
 // nonUnixArchiveAction decides a WalkDir entry from the current attributes.
@@ -87,14 +102,14 @@ func nonUnixArchiveAction(path string, isDir bool, mode fs.FileMode) (archiveWal
 		return cachedArchiveAction(isDir, mode), nil
 	}
 	if st.isReparse {
-		switch st.tag {
-		case archiveReparseTagSymlink, archiveReparseTagMountPoint:
-			return 0, errTaskArchiveSkipSymlink
-		case archiveReparseTagAFUnix:
-			return archiveWalkSkipSpecial, nil
-		default:
-			return 0, &os.PathError{Op: "open", Path: path, Err: errTaskArchiveReparsePoint}
+		action, err := classifyReparseTag(path, st.tag)
+		if err != nil {
+			return 0, err
 		}
+		if action == archiveWalkSkipSymlink {
+			return 0, errTaskArchiveSkipSymlink
+		}
+		return action, nil
 	}
 	if st.isDir {
 		if !isDir {

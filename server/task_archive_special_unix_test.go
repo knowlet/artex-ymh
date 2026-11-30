@@ -75,8 +75,8 @@ func archiveSpecialRoundTrip(t *testing.T, absent []string, plant func(t *testin
 	if err := stage.commit(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Join(stage.payload, "files", "tasks", taskID)); err != nil {
-		t.Fatalf("stage with a skipped name was removed: %v", err)
+	if _, err := os.Lstat(stage.root); !os.IsNotExist(err) {
+		t.Fatalf("committed stage still present: %v", err)
 	}
 	extracted := filepath.Join(dataDir, "restore")
 	if err := extractTaskArchivePackage(archivePath, checksum, extracted); err != nil {

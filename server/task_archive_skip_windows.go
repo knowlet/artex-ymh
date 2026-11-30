@@ -5,7 +5,6 @@ package server
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -20,6 +19,7 @@ type windowsFileID struct {
 type windowsChild struct {
 	attr       uint32
 	tag        uint32
+	fileID     uint64
 	hasReparse bool
 	isDir      bool
 	kind       uint32
@@ -46,6 +46,36 @@ func windowsOpenDir(path string) (windows.Handle, error) {
 }
 
 func windowsOpenRelative(parent windows.Handle, name string, directory bool) (windows.Handle, error) {
+	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_OPEN_FOR_BACKUP_INTENT | windows.FILE_SYNCHRONOUS_IO_NONALERT)
+	access := uint32(windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+	if directory {
+		options |= windows.FILE_DIRECTORY_FILE
+		access |= windows.FILE_LIST_DIRECTORY
+	} else {
+		options |= windows.FILE_NON_DIRECTORY_FILE
+	}
+	return windowsOpenRelativeAccess(parent, name, access, options)
+}
+
+// windowsOpenRelativeData opens one child for reading. FILE_OPEN_REPARSE_POINT
+// keeps a symlink or junction from being followed. The parent handle is the
+// directory the walk already has open.
+func windowsOpenRelativeData(parent windows.Handle, name string) (windows.Handle, error) {
+	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_OPEN_FOR_BACKUP_INTENT | windows.FILE_SYNCHRONOUS_IO_NONALERT | windows.FILE_NON_DIRECTORY_FILE)
+	access := uint32(windows.FILE_READ_DATA | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+	return windowsOpenRelativeAccess(parent, name, access, options)
+}
+
+// windowsOpenChild opens one named child of parent without asking for a
+// directory or a file. Verification uses it so a replacement is visible as
+// whatever it is now, and so the directory's other names are not enumerated.
+func windowsOpenChild(parent windows.Handle, name string) (windows.Handle, error) {
+	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_OPEN_FOR_BACKUP_INTENT | windows.FILE_SYNCHRONOUS_IO_NONALERT)
+	access := uint32(windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+	return windowsOpenRelativeAccess(parent, name, access, options)
+}
+
+func windowsOpenRelativeAccess(parent windows.Handle, name string, access, options uint32) (windows.Handle, error) {
 	objectName, err := windows.NewNTUnicodeString(name)
 	if err != nil {
 		return 0, err
@@ -55,14 +85,6 @@ func windowsOpenRelative(parent windows.Handle, name string, directory bool) (wi
 		ObjectName:    objectName,
 	}
 	oa.Length = uint32(unsafe.Sizeof(*oa))
-	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_OPEN_FOR_BACKUP_INTENT | windows.FILE_SYNCHRONOUS_IO_NONALERT)
-	access := uint32(windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
-	if directory {
-		options |= windows.FILE_DIRECTORY_FILE
-		access |= windows.FILE_LIST_DIRECTORY
-	} else {
-		options |= windows.FILE_NON_DIRECTORY_FILE
-	}
 	var handle windows.Handle
 	var iosb windows.IO_STATUS_BLOCK
 	err = windows.NtCreateFile(
@@ -82,6 +104,14 @@ func windowsOpenRelative(parent windows.Handle, name string, directory bool) (wi
 		return 0, err
 	}
 	return handle, nil
+}
+
+func windowsStatusIs(err error, status windows.NTStatus) bool {
+	var got windows.NTStatus
+	if !errors.As(err, &got) {
+		return false
+	}
+	return got == status
 }
 
 func windowsHandleID(handle windows.Handle) (windowsFileID, error) {
@@ -118,7 +148,7 @@ func windowsListChildren(handle windows.Handle) (map[string]windowsChild, error)
 				return nil, errTaskArchiveSkipUnverified
 			}
 			if ent.name != "." && ent.name != ".." && skipNameOK(ent.name) {
-				child := windowsChild{attr: ent.attr}
+				child := windowsChild{attr: ent.attr, fileID: ent.fileID}
 				if ent.attr&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 					child.hasReparse = true
 					child.tag = ent.ea
@@ -139,64 +169,20 @@ func windowsListChildren(handle windows.Handle) (map[string]windowsChild, error)
 	}
 }
 
-func windowsChildKind(parent windows.Handle, name string, child windowsChild) (windowsChild, error) {
-	if child.hasReparse {
-		switch child.tag {
-		case archiveReparseTagSymlink, archiveReparseTagMountPoint, archiveReparseTagAFUnix:
-			return child, nil
-		default:
-			return windowsChild{}, &os.PathError{Op: "open", Path: name, Err: errTaskArchiveReparsePoint}
-		}
-	}
-	if child.isDir {
-		return windowsChild{}, errTaskArchiveDirectory(name)
-	}
-	handle, err := windowsOpenRelative(parent, name, false)
-	if err != nil {
-		return windowsChild{}, &os.PathError{Op: "open", Path: name, Err: errTaskArchiveSkipUnverified}
-	}
-	defer windows.CloseHandle(handle)
-	kind, err := windows.GetFileType(handle)
-	if err != nil || kind == windows.FILE_TYPE_UNKNOWN {
-		return windowsChild{}, &os.PathError{Op: "stat", Path: name, Err: errTaskArchiveSkipUnverified}
-	}
-	child.kind = kind
-	return child, nil
-}
-
-func recordSkippedArchivePath(path string, skips *archiveSkipJournal) error {
+// recordWindowsSkip stores the skip decision already made for name in the
+// directory handle id was read from. child is that decision: its reparse tag
+// or file type, not a later lookup of the path.
+func recordWindowsSkip(id windowsFileID, name string, child windowsChild, skips *archiveSkipJournal) error {
 	if skips == nil {
 		return errors.New("nil task archive skip journal")
 	}
-	name := filepath.Base(path)
 	if !skipNameOK(name) {
-		return &os.PathError{Op: "open", Path: path, Err: errTaskArchiveSkipUnverified}
-	}
-	parent, err := windowsOpenDir(filepath.Dir(path))
-	if err != nil {
-		return &os.PathError{Op: "open", Path: path, Err: errTaskArchiveSkipUnverified}
-	}
-	defer windows.CloseHandle(parent)
-	id, err := windowsHandleID(parent)
-	if err != nil {
-		return &os.PathError{Op: "stat", Path: path, Err: errTaskArchiveSkipUnverified}
+		return &os.PathError{Op: "open", Path: name, Err: errTaskArchiveSkipUnverified}
 	}
 	if id.attr&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return &os.PathError{Op: "open", Path: path, Err: errTaskArchiveSkipUnverified}
+		return &os.PathError{Op: "open", Path: name, Err: errTaskArchiveSkipUnverified}
 	}
-	children, err := windowsListChildren(parent)
-	if err != nil {
-		return &os.PathError{Op: "stat", Path: path, Err: errTaskArchiveSkipUnverified}
-	}
-	child, ok := children[name]
-	if !ok {
-		return &os.PathError{Op: "stat", Path: path, Err: errTaskArchiveSkipUnverified}
-	}
-	child, err = windowsChildKind(parent, name, child)
-	if err != nil {
-		return err
-	}
-	skips.Entries = append(skips.Entries, archiveSkipRecord{
+	skips.add(archiveSkipRecord{
 		ParentDev:  uint64(id.vol),
 		ParentIno:  id.idx,
 		Name:       name,
@@ -205,6 +191,41 @@ func recordSkippedArchivePath(path string, skips *archiveSkipJournal) error {
 		HasReparse: child.hasReparse,
 	})
 	return nil
+}
+
+// windowsStatChild reads one child relative to parent. It does not list the
+// directory. A reparse point keeps the tag from this open; a later regular
+// file is not reported as the type that authorized a skip.
+func windowsStatChild(parent windows.Handle, name string) (windowsChild, error) {
+	handle, err := windowsOpenChild(parent, name)
+	if err != nil {
+		return windowsChild{}, err
+	}
+	defer windows.CloseHandle(handle)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return windowsChild{}, err
+	}
+	child := windowsChild{attr: info.FileAttributes}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		tag, tagErr := windowsReparseTag(handle)
+		if tagErr != nil {
+			return windowsChild{}, tagErr
+		}
+		child.hasReparse = true
+		child.tag = tag
+		return child, nil
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		child.isDir = true
+		return child, nil
+	}
+	kind, err := windows.GetFileType(handle)
+	if err != nil || kind == windows.FILE_TYPE_UNKNOWN {
+		return windowsChild{}, errTaskArchiveSkipUnverified
+	}
+	child.kind = kind
+	return child, nil
 }
 
 func verifyArchiveSkipJournal(root string, skips *archiveSkipJournal) error {
@@ -217,7 +238,8 @@ func verifyArchiveSkipJournal(root string, skips *archiveSkipJournal) error {
 	}
 	defer windows.CloseHandle(handle)
 	found := make([]bool, len(skips.Entries))
-	if err := windowsVerifyHandle(handle, skips.Entries, found); err != nil {
+	index := indexArchiveSkips(skips.Entries)
+	if err := windowsVerifyHandle(handle, skips.Entries, index, found); err != nil {
 		return err
 	}
 	for i, ok := range found {
@@ -228,7 +250,7 @@ func verifyArchiveSkipJournal(root string, skips *archiveSkipJournal) error {
 	return nil
 }
 
-func windowsVerifyHandle(handle windows.Handle, entries []archiveSkipRecord, found []bool) error {
+func windowsVerifyHandle(handle windows.Handle, entries []archiveSkipRecord, index map[archiveParentKey][]int, found []bool) error {
 	id, err := windowsHandleID(handle)
 	if err != nil {
 		return &os.PathError{Op: "stat", Path: ".", Err: errTaskArchiveSkipUnverified}
@@ -236,29 +258,16 @@ func windowsVerifyHandle(handle windows.Handle, entries []archiveSkipRecord, fou
 	if id.attr&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return nil
 	}
+	for _, i := range index[archiveParentKey{dev: uint64(id.vol), ino: id.idx}] {
+		rec := entries[i]
+		if err := matchWindowsSkip(handle, rec); err != nil {
+			return err
+		}
+		found[i] = true
+	}
 	children, err := windowsListChildren(handle)
 	if err != nil {
 		return &os.PathError{Op: "stat", Path: ".", Err: errTaskArchiveSkipUnverified}
-	}
-	for i, rec := range entries {
-		if rec.ParentDev != uint64(id.vol) || rec.ParentIno != id.idx {
-			continue
-		}
-		child, ok := children[rec.Name]
-		if !ok || !skipNameOK(rec.Name) {
-			return &os.PathError{Op: "stat", Path: rec.Name, Err: errTaskArchiveSkipUnverified}
-		}
-		if !child.hasReparse && !child.isDir {
-			observed, kindErr := windowsChildKind(handle, rec.Name, child)
-			if kindErr != nil {
-				return kindErr
-			}
-			child = observed
-		}
-		if err := skipRecordMatches(rec, child.kind, child.hasReparse, child.tag); err != nil {
-			return &os.PathError{Op: "stat", Path: rec.Name, Err: err}
-		}
-		found[i] = true
 	}
 	for name, child := range children {
 		if !child.isDir || child.hasReparse {
@@ -268,9 +277,39 @@ func windowsVerifyHandle(handle windows.Handle, entries []archiveSkipRecord, fou
 		if err != nil {
 			return &os.PathError{Op: "open", Path: name, Err: errTaskArchiveSkipUnverified}
 		}
-		err = windowsVerifyHandle(next, entries, found)
+		err = windowsVerifyHandle(next, entries, index, found)
 		_ = windows.CloseHandle(next)
 		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func matchWindowsSkip(parent windows.Handle, rec archiveSkipRecord) error {
+	if !skipNameOK(rec.Name) {
+		return &os.PathError{Op: "stat", Path: rec.Name, Err: errTaskArchiveSkipUnverified}
+	}
+	child, err := windowsStatChild(parent, rec.Name)
+	if err != nil {
+		return &os.PathError{Op: "stat", Path: rec.Name, Err: errTaskArchiveSkipUnverified}
+	}
+	if err := skipRecordMatches(rec, child.kind, child.hasReparse, child.tag); err != nil {
+		return &os.PathError{Op: "stat", Path: rec.Name, Err: err}
+	}
+	return nil
+}
+
+func recheckWindowsSkips(parent windows.Handle, skips *archiveSkipJournal) error {
+	if skips == nil || len(skips.Entries) == 0 {
+		return nil
+	}
+	id, err := windowsHandleID(parent)
+	if err != nil {
+		return &os.PathError{Op: "stat", Path: ".", Err: errTaskArchiveSkipUnverified}
+	}
+	for _, index := range skips.parentIndexes(uint64(id.vol), id.idx) {
+		if err := matchWindowsSkip(parent, skips.Entries[index]); err != nil {
 			return err
 		}
 	}
