@@ -3,6 +3,7 @@
 package server
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -122,13 +123,22 @@ func TestTaskArchiveRefusesInvalidUTF8Path(t *testing.T) {
 	dataDir := t.TempDir()
 	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
 	transcript := filepath.Join(dataDir, "transcripts", "exp73-"+string([]byte{0xff})+".jsonl")
-	for _, path := range []string{taskFile, transcript} {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(transcript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, []byte("kept"), 0o600); err != nil {
+		// APFS rejects a byte that is not valid UTF-8. The validator itself is
+		// covered on every platform by TestRejectNonUTF8ArchivePaths.
+		if errors.Is(err, syscall.EINVAL) {
+			t.Skipf("filesystem rejects a non-UTF-8 name: %v", err)
 		}
-		if err := os.WriteFile(path, []byte("kept"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		t.Fatal(err)
 	}
 	_, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
 	if err == nil || !strings.Contains(err.Error(), "not valid UTF-8") {

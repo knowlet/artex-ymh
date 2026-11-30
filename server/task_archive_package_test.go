@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/klauspost/compress/zstd"
@@ -158,7 +160,7 @@ func TestTaskArchiveStageJournalRollsBackInterruptedMoves(t *testing.T) {
 		t.Fatalf("journal moves=%d, want 2", len(journal.Moves))
 	}
 	recovered := &taskArchiveFileStage{root: stage.root, payload: stage.payload, journal: journal}
-	if err := recovered.rollback(); err != nil {
+	if err := cleanupUncommittedArchive(dataDir, recovered); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{taskFile, transcriptFile} {
@@ -197,7 +199,7 @@ func TestTaskArchiveRollbackRestoresNestedRootFirst(t *testing.T) {
 			},
 		},
 	}
-	if err := stage.rollback(); err != nil {
+	if err := cleanupUncommittedArchive(dataDir, stage); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.ReadFile(filepath.Join(innerSrc, "note.txt")); err != nil || string(got) != "inner" {
@@ -522,6 +524,27 @@ func TestRecoverCommittedArchiveStageIsRemoved(t *testing.T) {
 		})
 	}
 
+	t.Run("empty journal", func(t *testing.T) {
+		dataDir := t.TempDir()
+		root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "8")
+		kept := filepath.Join(root, "payload", "only-copy.txt")
+		if err := os.MkdirAll(filepath.Dir(kept), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(kept, []byte("only"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "journal.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveStages(dataDir, readyArchiveLookup{}); err == nil {
+			t.Fatal("empty journal was treated as a finished archive")
+		}
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("empty journal stage was removed: %v", err)
+		}
+	})
+
 	t.Run("corrupt journal", func(t *testing.T) {
 		dataDir := t.TempDir()
 		root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "8")
@@ -556,4 +579,59 @@ func TestRecoverCommittedArchiveStageIsRemoved(t *testing.T) {
 			t.Fatalf("journal-less stage err=%v", err)
 		}
 	})
+}
+
+func TestRejectNonUTF8ArchivePaths(t *testing.T) {
+	bad := string([]byte{0xff})
+	err := rejectNonUTF8ArchivePaths("42", []archiveFileMove{{
+		Source:   filepath.Join("transcripts", "exp73-"+bad+".jsonl"),
+		Relative: filepath.Join("files", "transcripts", "exp73-"+bad+".jsonl"),
+	}})
+	if err == nil || !strings.Contains(err.Error(), "not valid UTF-8") {
+		t.Fatalf("recorded path error = %v", err)
+	}
+	if err := rejectNonUTF8ArchivePaths(bad, nil); err == nil {
+		t.Fatal("invalid task id was accepted")
+	}
+	if err := rejectNonUTF8ArchivePaths("42", []archiveFileMove{{
+		Source: filepath.Join("tasks", "42"), Relative: filepath.Join("files", "tasks", "42"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoverReplacementByteKeepsStage(t *testing.T) {
+	dataDir := t.TempDir()
+	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "9")
+	kept := filepath.Join(root, "payload", "files", "transcripts", "kept.jsonl")
+	if err := os.MkdirAll(filepath.Dir(kept), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kept, []byte("only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	replaced := "exp73-" + string(utf8.RuneError) + ".jsonl"
+	journal := archiveStageJournal{
+		ArchiveID: 9,
+		TaskID:    "42",
+		Moves: []archiveFileMove{{
+			Source:   filepath.Join(dataDir, "transcripts", replaced),
+			Relative: filepath.Join("files", "transcripts", replaced),
+		}},
+	}
+	if err := writeArchiveJournal(filepath.Join(root, "journal.json"), journal); err != nil {
+		t.Fatal(err)
+	}
+	lookup := archiveLookupFunc(func(int64) (*pgdb.TaskArchive, error) {
+		return &pgdb.TaskArchive{State: pgdb.ArchiveFailed}, nil
+	})
+	if err := recoverTaskArchiveStages(dataDir, lookup); err == nil {
+		t.Fatal("missing U+FFFD path was treated as success")
+	}
+	if got, err := os.ReadFile(kept); err != nil || string(got) != "only" {
+		t.Fatalf("stage copy = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "journal.json")); err != nil {
+		t.Fatalf("journal was deleted: %v", err)
+	}
 }

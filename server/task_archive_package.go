@@ -143,7 +143,7 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 			return nil, err
 		}
 		if err := stage.applyMoves(); err != nil {
-			_ = stage.rollback()
+			_ = cleanupUncommittedArchive(dataDir, stage)
 			return nil, err
 		}
 		return stage, nil
@@ -180,18 +180,18 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	// way cannot name the real path, and rollback then deletes the stage that
 	// holds the only copy. Refuse before the first rename, with nothing moved.
 	if err := rejectNonUTF8ArchivePaths(taskID, targets); err != nil {
-		_ = stage.rollback()
+		_ = cleanupUncommittedArchive(dataDir, stage)
 		return nil, err
 	}
 	// Persist the complete plan before the first rename. Recovery can therefore
 	// roll back any prefix of the moves after an abrupt process termination.
 	stage.journal.Moves = targets
 	if err := writeArchiveJournal(journalPath, stage.journal); err != nil {
-		_ = stage.rollback()
+		_ = cleanupUncommittedArchive(dataDir, stage)
 		return nil, err
 	}
 	if err := stage.applyMoves(); err != nil {
-		_ = stage.rollback()
+		_ = cleanupUncommittedArchive(dataDir, stage)
 		return nil, err
 	}
 	return stage, nil
@@ -256,6 +256,12 @@ func (s *taskArchiveFileStage) restoreMoves() error {
 	for _, move := range moves {
 		staged := filepath.Join(s.payload, move.Relative)
 		if _, err := os.Lstat(staged); os.IsNotExist(err) {
+			// A previous journal stored an invalid UTF-8 byte as U+FFFD.
+			// The staged tree still holds the original name, so a missing
+			// replacement path is not "the rename never happened".
+			if strings.ContainsRune(move.Source, utf8.RuneError) || strings.ContainsRune(move.Relative, utf8.RuneError) {
+				errs = append(errs, fmt.Errorf("archive journal path replaced an invalid UTF-8 byte and is missing: %s", move.Relative))
+			}
 			continue
 		} else if err != nil {
 			errs = append(errs, err)
@@ -279,16 +285,22 @@ func (s *taskArchiveFileStage) restoreMoves() error {
 	return errors.Join(errs...)
 }
 
-func (s *taskArchiveFileStage) rollback() error {
-	if s == nil || s.done {
+// cleanupUncommittedArchive is the only cleanup for an archive that did not
+// commit. Live failure and startup recovery both use it: restore the roots,
+// remove both package names, and delete the stage journal last. The journal
+// stays when either earlier step fails, so a later startup can finish.
+func cleanupUncommittedArchive(dataDir string, stage *taskArchiveFileStage) error {
+	if stage == nil || stage.done {
 		return nil
 	}
-	err := s.restoreMoves()
-	if err == nil {
-		err = os.RemoveAll(s.root)
+	restoreErr := stage.restoreMoves()
+	removeErr := removeUncommittedArchivePackage(dataDir, stage.journal)
+	var stageErr error
+	if restoreErr == nil && removeErr == nil {
+		stageErr = os.RemoveAll(stage.root)
 	}
-	s.done = true
-	return err
+	stage.done = true
+	return errors.Join(restoreErr, removeErr, stageErr)
 }
 
 func archiveMoveDepth(relative string) int {
@@ -506,6 +518,13 @@ func recoverTaskArchiveStages(dataDir string, pg taskArchiveLookup) error {
 			errs = append(errs, err)
 			continue
 		}
+		stageID, parseErr := strconv.ParseInt(entry.Name(), 10, 64)
+		if parseErr != nil || stageID <= 0 || journal.ArchiveID != stageID {
+			// An empty object decodes with archive id 0. That is not this
+			// directory, and it must not be treated as a missing archive row.
+			errs = append(errs, fmt.Errorf("task archive stage %s has journal archive id %d", entry.Name(), journal.ArchiveID))
+			continue
+		}
 		archive, getErr := pg.GetTaskArchive(journal.ArchiveID)
 		if getErr != nil {
 			errs = append(errs, getErr)
@@ -522,25 +541,8 @@ func recoverTaskArchiveStages(dataDir string, pg taskArchiveLookup) error {
 			continue
 		}
 		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal}
-		// Restore first, then remove both package names, and delete the journal
-		// only after both succeed. Removing the journal first leaves a package
-		// that a later startup cannot find, because recovery only walks stages.
-		restoreErr := stage.restoreMoves()
-		if restoreErr != nil {
-			errs = append(errs, restoreErr)
-		}
-		// ArchivePath is stored only by the transaction that marks the row
-		// ready. A crash during compression, or after the package is renamed
-		// into place and before that transaction, leaves the column empty.
-		// The names are determined by the task and archive ids in the journal.
-		removeErr := removeUncommittedArchivePackage(dataDir, journal)
-		if removeErr != nil {
-			errs = append(errs, removeErr)
-		}
-		if restoreErr == nil && removeErr == nil {
-			if err := os.RemoveAll(root); err != nil {
-				errs = append(errs, err)
-			}
+		if err := cleanupUncommittedArchive(dataDir, stage); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
