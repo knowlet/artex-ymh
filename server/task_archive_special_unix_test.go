@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -90,5 +91,57 @@ func archiveSpecialRoundTrip(t *testing.T, absent []string, plant func(t *testin
 	}
 	if got, err := os.ReadFile(evidence); err != nil || string(got) != "task evidence" {
 		t.Fatalf("restored %s = %q, %v", evidence, got, err)
+	}
+}
+
+func TestTaskArchiveStageModeIsPrivate(t *testing.T) {
+	dataDir := t.TempDir()
+	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{stage.root, filepath.Dir(stage.root)} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Fatalf("%s mode %o, want 0700", path, info.Mode().Perm())
+		}
+	}
+}
+
+func TestTaskArchiveRefusesInvalidUTF8Path(t *testing.T) {
+	dataDir := t.TempDir()
+	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	transcript := filepath.Join(dataDir, "transcripts", "exp73-"+string([]byte{0xff})+".jsonl")
+	for _, path := range []string{taskFile, transcript} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("kept"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
+	if err == nil || !strings.Contains(err.Error(), "not valid UTF-8") {
+		t.Fatalf("stage error = %v", err)
+	}
+	for _, path := range []string{taskFile, transcript} {
+		got, readErr := os.ReadFile(path)
+		if readErr != nil || string(got) != "kept" {
+			t.Fatalf("%s = %q, %v", path, got, readErr)
+		}
+	}
+	staged := filepath.Join(taskArchiveRoot(dataDir), ".staging", "9", "payload", "files", "transcripts")
+	if _, statErr := os.Lstat(staged); !os.IsNotExist(statErr) {
+		t.Fatalf("invalid name was moved into the stage: %v", statErr)
 	}
 }

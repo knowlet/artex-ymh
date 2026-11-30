@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/klauspost/compress/zstd"
@@ -110,7 +111,8 @@ func taskArchivePath(dataDir string, archiveID int64, taskID string) string {
 
 // makePrivateArchiveDir creates path and forces mode 0700. The stage is
 // private to the archiver. MkdirAll applies the process umask, so the
-// directory is chmod'd after it exists.
+// directory is chmod'd after it exists. On Windows, Chmod only clears the
+// read-only bit, so the directory keeps the parent ACL.
 func makePrivateArchiveDir(path string) error {
 	if err := os.MkdirAll(path, archiveDirMode); err != nil {
 		return err
@@ -174,6 +176,13 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 			Source: filepath.Join(transcriptDir, name), Relative: filepath.Join("files", "transcripts", name),
 		})
 	}
+	// JSON replaces an invalid UTF-8 byte with U+FFFD. A journal written that
+	// way cannot name the real path, and rollback then deletes the stage that
+	// holds the only copy. Refuse before the first rename, with nothing moved.
+	if err := rejectNonUTF8ArchivePaths(taskID, targets); err != nil {
+		_ = stage.rollback()
+		return nil, err
+	}
 	// Persist the complete plan before the first rename. Recovery can therefore
 	// roll back any prefix of the moves after an abrupt process termination.
 	stage.journal.Moves = targets
@@ -217,8 +226,23 @@ func (s *taskArchiveFileStage) applyMoves() error {
 	return nil
 }
 
-func (s *taskArchiveFileStage) rollback() error {
-	if s == nil || s.done {
+func rejectNonUTF8ArchivePaths(taskID string, moves []archiveFileMove) error {
+	if !utf8.ValidString(taskID) {
+		return fmt.Errorf("task archive id is not valid UTF-8: %q", taskID)
+	}
+	for _, move := range moves {
+		if !utf8.ValidString(move.Source) || !utf8.ValidString(move.Relative) {
+			return fmt.Errorf("task archive path is not valid UTF-8: %q", move.Source)
+		}
+	}
+	return nil
+}
+
+// restoreMoves puts recorded roots back at their source paths and leaves the
+// stage journal in place. Deleting the journal is a separate step: recovery
+// still needs it if a package file cannot be removed.
+func (s *taskArchiveFileStage) restoreMoves() error {
+	if s == nil {
 		return nil
 	}
 	// A recorded root that lives inside another recorded root has to move
@@ -252,13 +276,19 @@ func (s *taskArchiveFileStage) rollback() error {
 			errs = append(errs, err)
 		}
 	}
-	if len(errs) == 0 {
-		if err := os.RemoveAll(s.root); err != nil {
-			errs = append(errs, err)
-		}
+	return errors.Join(errs...)
+}
+
+func (s *taskArchiveFileStage) rollback() error {
+	if s == nil || s.done {
+		return nil
+	}
+	err := s.restoreMoves()
+	if err == nil {
+		err = os.RemoveAll(s.root)
 	}
 	s.done = true
-	return errors.Join(errs...)
+	return err
 }
 
 func archiveMoveDepth(relative string) int {
@@ -492,15 +522,25 @@ func recoverTaskArchiveStages(dataDir string, pg taskArchiveLookup) error {
 			continue
 		}
 		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal}
-		if err := stage.rollback(); err != nil {
-			errs = append(errs, err)
+		// Restore first, then remove both package names, and delete the journal
+		// only after both succeed. Removing the journal first leaves a package
+		// that a later startup cannot find, because recovery only walks stages.
+		restoreErr := stage.restoreMoves()
+		if restoreErr != nil {
+			errs = append(errs, restoreErr)
 		}
 		// ArchivePath is stored only by the transaction that marks the row
 		// ready. A crash during compression, or after the package is renamed
 		// into place and before that transaction, leaves the column empty.
 		// The names are determined by the task and archive ids in the journal.
-		if err := removeUncommittedArchivePackage(dataDir, journal); err != nil {
-			errs = append(errs, err)
+		removeErr := removeUncommittedArchivePackage(dataDir, journal)
+		if removeErr != nil {
+			errs = append(errs, removeErr)
+		}
+		if restoreErr == nil && removeErr == nil {
+			if err := os.RemoveAll(root); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)

@@ -157,15 +157,6 @@ func TestTaskArchiveStageJournalRollsBackInterruptedMoves(t *testing.T) {
 	if len(journal.Moves) != 2 {
 		t.Fatalf("journal moves=%d, want 2", len(journal.Moves))
 	}
-	for _, path := range []string{stage.root, filepath.Dir(stage.root)} {
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o700 {
-			t.Fatalf("%s mode %o, want 0700", path, info.Mode().Perm())
-		}
-	}
 	recovered := &taskArchiveFileStage{root: stage.root, payload: stage.payload, journal: journal}
 	if err := recovered.rollback(); err != nil {
 		t.Fatal(err)
@@ -297,6 +288,68 @@ func TestRecoverUncommittedArchiveRemovesDerivedPackage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRecoverUncommittedArchiveKeepsJournalWhenPackageRemains(t *testing.T) {
+	dataDir := t.TempDir()
+	taskFile := filepath.Join(dataDir, "tasks", "42", "evidence.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
+	if err != nil {
+		t.Fatal(err)
+	}
+	derived := taskArchivePath(dataDir, 9, "42")
+	partial := derived + ".partial"
+	if err := os.MkdirAll(filepath.Dir(derived), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// os.Remove of a non-empty directory fails. That is the transient unlink
+	// failure: the package is still on disk, so the journal has to stay.
+	if err := os.MkdirAll(filepath.Join(derived, "blocked"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(partial, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lookup := archiveLookupFunc(func(int64) (*pgdb.TaskArchive, error) {
+		return &pgdb.TaskArchive{State: pgdb.ArchiveFailed}, nil
+	})
+	if err := recoverTaskArchiveStages(dataDir, lookup); err == nil {
+		t.Fatal("package removal failure was ignored")
+	}
+	if _, err := os.Lstat(taskFile); err != nil {
+		t.Fatalf("workspace was not restored: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stage.root, "journal.json")); err != nil {
+		t.Fatalf("journal was deleted while the package remained: %v", err)
+	}
+	if _, err := os.Lstat(derived); err != nil {
+		t.Fatalf("blocked package err=%v", err)
+	}
+	if _, err := os.Lstat(partial); !os.IsNotExist(err) {
+		t.Fatalf("partial package err=%v", err)
+	}
+
+	if err := os.RemoveAll(derived); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(derived, []byte("package"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverTaskArchiveStages(dataDir, lookup); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(stage.root, "journal.json")); !os.IsNotExist(err) {
+		t.Fatalf("journal after the package was removed: %v", err)
+	}
+	if _, err := os.Lstat(derived); !os.IsNotExist(err) {
+		t.Fatalf("package after the second recovery: %v", err)
 	}
 }
 
