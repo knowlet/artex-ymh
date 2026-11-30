@@ -519,6 +519,28 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 	return staged, false, nil
 }
 
+// Returned by openTaskArchiveRegular when the opened inode must not be stored.
+// Symlinks are skipped rather than followed; other non-regular files are skipped
+// rather than failing the archive.
+var (
+	errTaskArchiveSkipSymlink = errors.New("task archive symlink")
+	errTaskArchiveSkipSpecial = errors.New("task archive non-regular file")
+)
+
+// taskArchiveBeforeOpen, if set, runs after a non-directory path has been
+// listed as a regular file and before that path is opened. Tests replace the
+// file in that window.
+var taskArchiveBeforeOpen func(path string)
+
+func writeTaskArchiveHeader(w *tar.Writer, info fs.FileInfo, relative string) error {
+	header, err := tar.FileInfoHeader(info, "")
+	if err != nil {
+		return err
+	}
+	header.Name = filepath.ToSlash(relative)
+	return w.WriteHeader(header)
+}
+
 func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
 	if snapshot == nil {
 		return 0, 0, "", errors.New("nil task archive snapshot")
@@ -584,28 +606,38 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 			log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", current)
 			return nil
 		}
-		if !entry.IsDir() && !info.Mode().IsRegular() {
-			// Only directories and regular files are supported by the unpacker.
-			// Opening a FIFO may block; sockets and devices cannot be restored.
+		if entry.IsDir() {
+			return writeTaskArchiveHeader(tarWriter, info, relative)
+		}
+		if !info.Mode().IsRegular() {
+			// A FIFO, socket, or device already visible here is not opened.
+			// FIFOs could block os.Open; sockets make tar.FileInfoHeader fail.
 			log.Printf("[task-archive] 跳过非普通文件（归档不支持）：%s", current)
 			return nil
 		}
-		header, err := tar.FileInfoHeader(info, "")
+		// This stat and the open are different lookups. Staging renames the
+		// workspace, but a process that kept its cwd can swap in a FIFO before
+		// open and stall the single archive worker. Re-check the descriptor.
+		if taskArchiveBeforeOpen != nil {
+			taskArchiveBeforeOpen(current)
+		}
+		input, info, err := openTaskArchiveRegular(current)
 		if err != nil {
+			if errors.Is(err, errTaskArchiveSkipSymlink) {
+				log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", current)
+				return nil
+			}
+			if errors.Is(err, errTaskArchiveSkipSpecial) {
+				log.Printf("[task-archive] 跳过非普通文件（归档不支持）：%s", current)
+				return nil
+			}
 			return err
 		}
-		header.Name = filepath.ToSlash(relative)
-		if err := tarWriter.WriteHeader(header); err != nil {
+		if err := writeTaskArchiveHeader(tarWriter, info, relative); err != nil {
+			_ = input.Close()
 			return err
-		}
-		if entry.IsDir() {
-			return nil
 		}
 		originalSize += info.Size()
-		input, err := os.Open(current)
-		if err != nil {
-			return err
-		}
 		_, copyErr := io.Copy(tarWriter, input)
 		closeErr := input.Close()
 		return errors.Join(copyErr, closeErr)
