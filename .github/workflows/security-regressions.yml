@@ -126,6 +126,11 @@ jobs:
             ./server ./mcphttp ./selfupdate \
             -run '^(TestLogSink|TestUpdateAndRollback|TestUpdateRoutesReject|TestConcurrentRollbacks|TestSettlePreserves|TestNewSSEHandshake|TestLoginThrottle|TestSecurityPGConcurrent)'
           go test -race -v -count=1 -p=1 -timeout=10m ./traffic
+      - name: Search provider contracts and persisted settings
+        run: |
+          test -n "$ARTEX_AUTH_TEST_DSN"
+          go test -race -count=1 -p=1 -timeout=3m ./websearch
+          go test -race -count=1 -p=1 -timeout=3m ./agent ./server -run '^TestWebSearch'
       - name: Full Go regression and vet gates (baseline failures remain failures)
         id: candidate_gate
         run: |
@@ -210,8 +215,8 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Existing authentication and URL safety regressions
-        run: node --test web/src/lib/auth-refresh.test.mjs web/src/lib/safe-href.test.mjs
+      - name: Authentication, URL safety and search settings regressions
+        run: node --test web/src/lib/auth-refresh.test.mjs web/src/lib/safe-href.test.mjs web/src/lib/web-search.test.mjs web/src/lib/web-search-mock.test.mjs
       - run: npm ci
         working-directory: web
       - name: Type check notification security options

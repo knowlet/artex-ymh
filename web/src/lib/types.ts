@@ -917,15 +917,23 @@ export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
-  // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
+  // Web search. *_key_set fields reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
   web_search_enabled: boolean;
-  web_search_backend: string; // "ddgs" | "brave-free" | "tavily" | "deepseek"
+  web_search_backend: string; // ddgs | brave-free | tavily | anspire | bocha | bocha-ai | exa | firecrawl | deepseek
   brave_key_set: boolean;
   tavily_key_set: boolean;
+  anspire_key_set: boolean;
+  bocha_key_set: boolean; // shared by bocha and bocha-ai
+  exa_key_set: boolean;
+  firecrawl_key_set: boolean;
   // write-only: only sent on PUT to store/clear the key.
   brave_search_api_key?: string;
   tavily_search_api_key?: string;
+  anspire_search_api_key?: string;
+  bocha_search_api_key?: string;
+  exa_search_api_key?: string;
+  firecrawl_search_api_key?: string;
   // 独立出口代理(http/https/socks5)，用于访问搜索端点；与记录流量的 MITM 代理无关。空=直连。
   web_search_proxy?: string;
   // 全局出口代理(http/https/socks5，可带 user:pass)，所有目标流量走它。开启流量捕获时作为
@@ -949,6 +957,20 @@ export interface Settings {
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
 }
+
+export type WebSearchProbeRequest = Partial<
+  Pick<
+    Settings,
+    | "web_search_backend"
+    | "web_search_proxy"
+    | "brave_search_api_key"
+    | "tavily_search_api_key"
+    | "anspire_search_api_key"
+    | "bocha_search_api_key"
+    | "exa_search_api_key"
+    | "firecrawl_search_api_key"
+  >
+>;
 
 // ---- 漏洞 IM 推送 ----
 
