@@ -57,6 +57,7 @@ func TestSSEMultilineAndEOFEvents(t *testing.T) {
 }
 
 func TestNewSSEHandshakeHonorsCallerCancellation(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
 	for _, mode := range []string{"headers", "endpoint"} {
 		t.Run(mode, func(t *testing.T) {
 			started := make(chan struct{})
@@ -102,6 +103,7 @@ func TestNewSSEHandshakeHonorsCallerCancellation(t *testing.T) {
 }
 
 func TestNewSSERejectsCrossOriginMessageEndpoint(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
 	var requests atomic.Int32
 	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
 	defer other.Close()
@@ -161,6 +163,7 @@ func TestSSEEndpointRequiresEventSeparator(t *testing.T) {
 }
 
 func TestNewSSETruncatedEndpointDoesNotPost(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
 	for _, suffix := range []string{"", "\n", "\r\n"} {
 		t.Run(fmt.Sprintf("%q", suffix), func(t *testing.T) {
 			var posts atomic.Int32
