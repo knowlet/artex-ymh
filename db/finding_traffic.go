@@ -348,6 +348,10 @@ type RecordedFinding struct {
 // ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
 // 事务内新加的推送事件写入同样应受调用方的取消与超时约束。
 func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
+	// The model supplies free text. Normalize it before the merge decision so
+	// both merged and newly created findings use the same severity in the row,
+	// node payload, and notification snapshot.
+	in.Severity = normalizeSeverity(in.Severity)
 	if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 		return nil, err
 	}

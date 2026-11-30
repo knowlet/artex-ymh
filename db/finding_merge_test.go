@@ -3,9 +3,12 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/notify"
 )
 
 func TestNormalizeVulnClass(t *testing.T) {
@@ -76,8 +79,11 @@ func TestMaxSeverity(t *testing.T) {
 		{"critical", "high", "critical"},
 		{"high", "high", "high"},
 		{"medium", "low", "medium"},
+		{" HIGH ", "high", "high"}, // a legacy mixed-case row is canonicalized on merge
+		{" medium ", " CRITICAL ", "critical"},
 		{"", "low", "low"},
-		{"weird", "", "weird"},        // 都未知:返回 a
+		{"weird", "", "weird"}, // 都未知:返回 a
+		{" Weird ", "", "weird"},
 		{"medium", "weird", "medium"}, // 未知按 0 处理
 	}
 	for _, c := range cases {
@@ -184,7 +190,7 @@ func TestRecordFindingTxMerge(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { d.Close() })
 
 	tk, err := d.CreateTask("合并测试", "目标", nil, 0, 0)
 	if err != nil {
@@ -249,7 +255,7 @@ func TestRecordFindingTxMerge(t *testing.T) {
 	// 1) 命中:同任务、confirmed、"SQL-Injection"≈"sqli"、主资产相同 → 合并
 	fid, nodeID := mkFinding("SQL-Injection", FindingConfirmed, []int64{assetA})
 	out := record(RecordFindingInput{
-		VulnClass: "sqli", Severity: "critical", Summary: "拿到凭据的深度利用",
+		VulnClass: "sqli", Severity: " CRITICAL ", Summary: "拿到凭据的深度利用",
 		Evidence: "新 PoC 输出", Worker: "w2", IntentID: intentID, AssetIDs: []int64{assetA},
 	})
 	if !out.Merged || out.FindingID != fid || out.NodeID != nodeID {
@@ -324,13 +330,58 @@ func TestRecordFindingTxMerge(t *testing.T) {
 
 	// 3) 归一化后不同类别 → 新建
 	mkFinding("xss", FindingConfirmed, []int64{assetA})
+	highChannel := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime,
+		fmt.Sprintf(`{"min_severity":"high","task_ids":[%d]}`, tk.ID))
+	criticalChannel := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime,
+		fmt.Sprintf(`{"min_severity":"critical","task_ids":[%d]}`, tk.ID))
 	out4 := record(RecordFindingInput{
-		VulnClass: "ssrf", Severity: "low", Summary: "ssrf", AssetIDs: []int64{assetA},
+		VulnClass: "ssrf", Severity: " HIGH ", Summary: "ssrf", AssetIDs: []int64{assetA},
 	})
 	if out4.Merged {
 		t.Fatalf("different class must not merge: %+v", out4)
 	}
 	defer func() { _, _ = d.DeleteFinding(out4.FindingID) }()
+	var createdSeverity, nodeSeverity, notifiedSeverity string
+	if err := d.QueryRow(`SELECT f.severity,n.payload->>'severity'
+		FROM findings f JOIN exploration_nodes n ON n.id=f.node_id WHERE f.id=$1`, out4.FindingID).
+		Scan(&createdSeverity, &nodeSeverity); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT snapshot->>'severity' FROM notification_events
+		WHERE finding_id=$1 AND kind='finding_created' ORDER BY id DESC LIMIT 1`, out4.FindingID).
+		Scan(&notifiedSeverity); err != nil {
+		t.Fatal(err)
+	}
+	if createdSeverity != SeverityHigh || nodeSeverity != SeverityHigh || notifiedSeverity != SeverityHigh {
+		t.Fatalf("new finding severity not canonical: row=%q node=%q notification=%q",
+			createdSeverity, nodeSeverity, notifiedSeverity)
+	}
+	var eventID int64
+	if err := d.QueryRow(`SELECT id FROM notification_events WHERE finding_id=$1 AND kind=$2
+		ORDER BY id DESC LIMIT 1`, out4.FindingID, notify.EventFindingCreated).Scan(&eventID); err != nil {
+		t.Fatal(err)
+	}
+	// Include all older pending events in the limit so this event is reached even
+	// when the package shares a disposable database with earlier tests.
+	var pendingThroughEvent int
+	if err := d.QueryRow(`SELECT count(*) FROM notification_events WHERE NOT fanned_out AND id<=$1`, eventID).
+		Scan(&pendingThroughEvent); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.FanOutPendingEvents(t.Context(), pendingThroughEvent); err != nil {
+		t.Fatal(err)
+	}
+	var deliveredHigh, deliveredCritical bool
+	if err := d.QueryRow(`SELECT
+		EXISTS(SELECT 1 FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2),
+		EXISTS(SELECT 1 FROM notification_deliveries WHERE event_id=$1 AND channel_id=$3)`,
+		eventID, highChannel.ID, criticalChannel.ID).Scan(&deliveredHigh, &deliveredCritical); err != nil {
+		t.Fatal(err)
+	}
+	if !deliveredHigh || deliveredCritical {
+		t.Fatalf("high-severity event delivery: high channel=%v critical channel=%v",
+			deliveredHigh, deliveredCritical)
+	}
 
 	// 4) 终态排除 + 主资产不同:assetB 上有一条 false_positive 的 sqli,
 	// 终态不参与合并;assetB 上无 confirmed/pending sqli → 新建
