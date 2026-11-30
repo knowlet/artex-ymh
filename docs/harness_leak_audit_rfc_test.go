@@ -10,15 +10,18 @@ import (
 )
 
 const (
+	safeguardsHeading = "## Proposed safeguards"
 	validationHeading = "## Defensive validation plan"
 	acceptanceHeading = "## Acceptance criteria for a future implementation"
 )
 
-// conflictingAuthorizationRFC denies an operation that lacks an authorization
-// record by a standalone audit event, while also linking every denial to an
-// exercise record whenever one exists. A registered exercise does not supply
-// that authorization record for every operation.
+// conflictingAuthorizationRFC attaches the standalone audit event to a missing
+// authorization record. That record is not the same thing as exercise registration.
 const conflictingAuthorizationRFC = `# RFC
+
+## Proposed safeguards
+
+Record denied operations as well as permitted ones.
 
 ## Defensive validation plan
 
@@ -28,6 +31,68 @@ const conflictingAuthorizationRFC = `# RFC
 
 1. Authorization and scope enforcement have integration tests using synthetic fixtures.
 2. When an exercise record exists, allowed and denied invocations link to that record. An invocation with no registered exercise is denied and produces a standalone audit event that records the denial reason.
+
+## Non-goals
+`
+
+// unregisteredMayProceedRFC records an unregistered denial only after the
+// invocation has already been denied, and it never links a permitted
+// invocation to the exercise record.
+const unregisteredMayProceedRFC = `# RFC
+
+## Proposed safeguards
+
+Record denied operations as well as permitted ones.
+
+## Defensive validation plan
+
+- Run an authorized exercise and verify that a permitted operation and its audit event can be correlated end to end.
+- Verify that an operation without an authorization record is denied. Verify that a denial with no registered exercise is recorded as a standalone audit event with the denial reason. Verify that, when an exercise record exists, the denial links to that record and records the denial reason.
+
+## Acceptance criteria for a future implementation
+
+2. An operation without an authorization record is denied. A denial with no registered exercise is recorded as a standalone audit event with the denial reason. When an exercise record exists, the denial links to that record and records the denial reason.
+
+## Non-goals
+`
+
+// reversedExerciseConditionRFC keeps the denial-link words but states them
+// for the case where no exercise record exists.
+const reversedExerciseConditionRFC = `# RFC
+
+## Proposed safeguards
+
+Record denied operations as well as permitted ones.
+
+## Defensive validation plan
+
+- Verify that an operation without an authorization record is denied. Verify that every invocation with no registered exercise is denied, including when an authorization record exists, and produces a standalone audit event with the denial reason. Verify that, when no exercise record exists, the denial links to that record and records the denial reason.
+- Run an authorized exercise and verify that a permitted operation links to its exercise record.
+
+## Acceptance criteria for a future implementation
+
+2. An operation without an authorization record is denied. Every invocation with no registered exercise is denied, including when an authorization record exists, and produces a standalone audit event with the denial reason. When no exercise record exists, the denial links to that record and records the denial reason. A permitted invocation links to its exercise record.
+
+## Non-goals
+`
+
+// laterBulletContradictsRFC appends a second authorization bullet that again
+// requires a standalone audit event for a missing authorization record.
+const laterBulletContradictsRFC = `# RFC
+
+## Proposed safeguards
+
+Record denied operations as well as permitted ones.
+
+## Defensive validation plan
+
+- Verify that an operation without an authorization record is denied. Verify that every invocation with no registered exercise is denied, including when an authorization record exists, and produces a standalone audit event with the denial reason. Verify that, when an exercise record exists, the denial links to that record and records the denial reason.
+- Run an authorized exercise and verify that a permitted operation links to its exercise record.
+- Verify that an operation without an authorization record is denied and that its standalone audit event records the denial reason.
+
+## Acceptance criteria for a future implementation
+
+2. An operation without an authorization record is denied. Every invocation with no registered exercise is denied, including when an authorization record exists, and produces a standalone audit event with the denial reason. When an exercise record exists, the denial links to that record and records the denial reason. A permitted invocation links to its exercise record.
 
 ## Non-goals
 `
@@ -48,28 +113,67 @@ func TestHarnessLeakRFCSeparatesAuthorizationFromExerciseRegistration(t *testing
 }
 
 func TestHarnessLeakRFCRejectsStandaloneDenialForMissingAuthorization(t *testing.T) {
-	problems := harnessLeakAuditProblems(conflictingAuthorizationRFC)
-	joined := strings.Join(problems, "\n")
-	for _, want := range []string{
+	assertProblems(t, conflictingAuthorizationRFC,
 		"validation: a missing authorization record denies the operation and does not by itself require a standalone audit event",
-		"validation: a denial with no registered exercise must be a standalone audit event with the denial reason",
-		"validation: when an exercise record exists, the denial links to that record and records the denial reason",
-		"criterion 2: a missing authorization record denies the operation and does not by itself require a standalone audit event",
+		"criterion 2: every invocation with no registered exercise is denied, including when an authorization record exists, and produces a standalone audit event with the denial reason",
 		"criterion 2: when an exercise record exists, the denial links to that record and records the denial reason",
-	} {
+		"criterion 2: a permitted invocation links to its exercise record",
+	)
+}
+
+func TestHarnessLeakRFCRejectsAllowedUnregisteredInvocation(t *testing.T) {
+	assertProblems(t, unregisteredMayProceedRFC,
+		"validation: every invocation with no registered exercise is denied, including when an authorization record exists, and produces a standalone audit event with the denial reason",
+		"validation: a permitted invocation links to its exercise record",
+		"criterion 2: every invocation with no registered exercise is denied, including when an authorization record exists, and produces a standalone audit event with the denial reason",
+		"criterion 2: a permitted invocation links to its exercise record",
+	)
+}
+
+func TestHarnessLeakRFCRejectsNegativeExerciseRecordCondition(t *testing.T) {
+	assertProblems(t, reversedExerciseConditionRFC,
+		"validation: when an exercise record exists, the denial links to that record and records the denial reason",
+		"criterion 2: when an exercise record exists, the denial links to that record and records the denial reason",
+		"acceptance criteria link to an exercise record without requiring that the record exists",
+	)
+}
+
+func TestHarnessLeakRFCRejectsLaterConflictingBullet(t *testing.T) {
+	assertProblems(t, laterBulletContradictsRFC,
+		"validation: a missing authorization record denies the operation and does not by itself require a standalone audit event",
+	)
+}
+
+func TestHarnessLeakRFCReadsDeniedOperationSafeguards(t *testing.T) {
+	problems := harnessLeakAuditProblems(strings.Replace(unregisteredMayProceedRFC, "Record denied operations as well as permitted ones.", "Keep audit records.", 1))
+	if !strings.Contains(strings.Join(problems, "\n"), "safeguards must record denied operations") {
+		t.Fatalf("safeguards were not checked:\n%s", strings.Join(problems, "\n"))
+	}
+}
+
+func assertProblems(t *testing.T, rfc string, wants ...string) {
+	t.Helper()
+	joined := strings.Join(harnessLeakAuditProblems(rfc), "\n")
+	for _, want := range wants {
 		if !strings.Contains(joined, want) {
-			t.Fatalf("conflicting RFC missing problem %q:\n%s", want, joined)
+			t.Fatalf("missing problem %q:\n%s", want, joined)
 		}
 	}
 }
 
 func harnessLeakAuditProblems(rfc string) []string {
 	var problems []string
+	safeguards, err := markdownSection(rfc, safeguardsHeading)
+	if err != nil {
+		problems = append(problems, err.Error())
+	} else if !strings.Contains(strings.ToLower(safeguards), "record denied operations") {
+		problems = append(problems, "safeguards must record denied operations")
+	}
 	validation, err := markdownSection(rfc, validationHeading)
 	if err != nil {
 		problems = append(problems, err.Error())
 	} else {
-		problems = append(problems, statementProblems(bulletText(validation), "validation")...)
+		problems = append(problems, validationProblems(validation)...)
 	}
 	criteria, err := markdownSection(rfc, acceptanceHeading)
 	if err != nil {
@@ -89,31 +193,82 @@ func harnessLeakAuditProblems(rfc string) []string {
 	if criterion2 == "" {
 		return append(problems, "missing acceptance criterion 2")
 	}
-	return append(problems, statementProblems(criterion2, "criterion 2")...)
+	return append(problems, traceabilityProblems(splitSentences(criterion2), "criterion 2")...)
 }
 
-func statementProblems(text, where string) []string {
-	sentences := splitSentences(text)
+func validationProblems(validation string) []string {
 	var problems []string
-	if !hasAll(sentences, "without an authorization record", "denied") || hasAll(sentences, "without an authorization record", "standalone audit event") {
-		problems = append(problems, where+": a missing authorization record denies the operation and does not by itself require a standalone audit event")
+	var sawAuth, sawUnregistered, sawDenialLink, sawPermitted bool
+	for _, bullet := range markdownItems(validation, true) {
+		sentences := splitSentences(bullet)
+		lower := strings.ToLower(bullet)
+		if strings.Contains(lower, "without an authorization record") {
+			sawAuth = true
+			problems = append(problems, missingAuthProblems(sentences, "validation")...)
+		}
+		if strings.Contains(lower, "no registered exercise") {
+			sawUnregistered = true
+			problems = append(problems, unregisteredProblems(sentences, "validation")...)
+		}
+		if strings.Contains(lower, "exercise record exists") {
+			sawDenialLink = true
+			problems = append(problems, denialLinkProblems(sentences, "validation")...)
+		}
+		if strings.Contains(lower, "permitted") {
+			sawPermitted = true
+			problems = append(problems, permittedLinkProblems(sentences, "validation")...)
+		}
 	}
-	if !hasAll(sentences, "no registered exercise", "standalone audit event", "denial reason") {
-		problems = append(problems, where+": a denial with no registered exercise must be a standalone audit event with the denial reason")
+	if !sawAuth {
+		problems = append(problems, missingAuthProblems(nil, "validation")...)
 	}
-	if !hasAll(sentences, "exercise record exists", "denial links", "denial reason") {
-		problems = append(problems, where+": when an exercise record exists, the denial links to that record and records the denial reason")
+	if !sawUnregistered {
+		problems = append(problems, unregisteredProblems(nil, "validation")...)
+	}
+	if !sawDenialLink {
+		problems = append(problems, denialLinkProblems(nil, "validation")...)
+	}
+	if !sawPermitted {
+		problems = append(problems, permittedLinkProblems(nil, "validation")...)
 	}
 	return problems
 }
 
-func bulletText(validation string) string {
-	for _, bullet := range markdownItems(validation, true) {
-		if strings.Contains(strings.ToLower(bullet), "without an authorization record") {
-			return bullet
-		}
+func traceabilityProblems(sentences []string, where string) []string {
+	var problems []string
+	problems = append(problems, missingAuthProblems(sentences, where)...)
+	problems = append(problems, unregisteredProblems(sentences, where)...)
+	problems = append(problems, denialLinkProblems(sentences, where)...)
+	problems = append(problems, permittedLinkProblems(sentences, where)...)
+	return problems
+}
+
+func missingAuthProblems(sentences []string, where string) []string {
+	if !hasAll(sentences, "without an authorization record", "denied") || hasAll(sentences, "without an authorization record", "standalone audit event") {
+		return []string{where + ": a missing authorization record denies the operation and does not by itself require a standalone audit event"}
 	}
-	return ""
+	return nil
+}
+
+func unregisteredProblems(sentences []string, where string) []string {
+	if !hasAll(sentences, "no registered exercise", "denied", "including when an authorization record exists", "standalone audit event", "denial reason") {
+		return []string{where + ": every invocation with no registered exercise is denied, including when an authorization record exists, and produces a standalone audit event with the denial reason"}
+	}
+	return nil
+}
+
+func denialLinkProblems(sentences []string, where string) []string {
+	if !hasAll(sentences, "when an exercise record exists", "denial links", "denial reason") {
+		return []string{where + ": when an exercise record exists, the denial links to that record and records the denial reason"}
+	}
+	return nil
+}
+
+func permittedLinkProblems(sentences []string, where string) []string {
+	if !hasAll(sentences, "permitted", "links", "exercise record") {
+		return []string{where + ": a permitted invocation links to its exercise record"}
+	}
+	return nil
 }
 
 func hasAll(sentences []string, phrases ...string) bool {
@@ -137,13 +292,16 @@ func containsAll(sentence string, phrases ...string) bool {
 
 func unconditionalExerciseLink(sentence string) bool {
 	lower := strings.ToLower(sentence)
-	if !strings.Contains(lower, "exercise record") {
+	if !strings.Contains(lower, "exercise record") || (!strings.Contains(lower, "link") && !strings.Contains(lower, "trace")) {
 		return false
 	}
-	if strings.Contains(lower, "exercise record exists") || strings.Contains(lower, "no registered exercise") {
+	if strings.Contains(lower, "when an exercise record exists") {
 		return false
 	}
-	return strings.Contains(lower, "link") || strings.Contains(lower, "trace")
+	if strings.Contains(lower, "permitted") && strings.Contains(lower, "links") {
+		return false
+	}
+	return true
 }
 
 func markdownSection(text, heading string) (string, error) {
