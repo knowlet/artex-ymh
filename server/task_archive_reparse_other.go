@@ -2,6 +2,6 @@
 
 package server
 
-func platformArchiveReparse(path string) (uint32, bool, error) {
-	return 0, false, nil
+func platformArchiveReparse(path string) (archiveFreshStat, error) {
+	return archiveFreshStat{}, nil
 }

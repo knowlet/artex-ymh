@@ -14,25 +14,30 @@ import (
 // without opening the file for data. FindFirstFile reports the tag in
 // Reserved0 when FILE_ATTRIBUTE_REPARSE_POINT is set, including for a cloud
 // placeholder Go has already labeled ModeIrregular.
-func platformArchiveReparse(path string) (uint32, bool, error) {
+func platformArchiveReparse(path string) (archiveFreshStat, error) {
 	opened, err := archiveWindowsPath(path)
 	if err != nil {
-		return 0, false, err
+		return archiveFreshStat{}, err
 	}
 	pathp, err := windows.UTF16PtrFromString(opened)
 	if err != nil {
-		return 0, false, err
+		return archiveFreshStat{}, err
 	}
 	var data windows.Win32finddata
 	handle, err := windows.FindFirstFile(pathp, &data)
 	if err != nil {
-		return 0, false, &os.PathError{Op: "FindFirstFile", Path: path, Err: err}
+		return archiveFreshStat{}, &os.PathError{Op: "FindFirstFile", Path: path, Err: err}
 	}
 	_ = windows.FindClose(handle)
-	if data.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-		return 0, false, nil
+	st := archiveFreshStat{
+		fresh: true,
+		isDir: data.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0,
 	}
-	return data.Reserved0, true, nil
+	if data.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		st.isReparse = true
+		st.tag = data.Reserved0
+	}
+	return st, nil
 }
 
 // archiveWindowsPath is the path passed to CreateFileW and FindFirstFile.

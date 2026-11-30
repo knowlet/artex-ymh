@@ -14,7 +14,7 @@ import (
 // directory still fails the archive. Reparse tags are resolved before a
 // directory is descended and before a non-regular file is skipped.
 func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) error {
-	return filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -29,11 +29,7 @@ func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) 
 		action, err := nonUnixArchiveAction(current, entry.IsDir(), info.Mode())
 		if err != nil {
 			if errors.Is(err, errTaskArchiveSkipSymlink) {
-				logTaskArchiveSkipSymlink(current)
-				if entry.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
+				return skipArchiveWalkEntry(current, entry, true)
 			}
 			return err
 		}
@@ -41,30 +37,55 @@ func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) 
 		case archiveWalkSkipSymlink:
 			// 归档格式端到端只支持普通文件与目录（解包端对其它类型直接报错），
 			// 无法还原符号链接。跳过而非整包失败：不读取链接目标，也不写入 symlink 条目。
-			logTaskArchiveSkipSymlink(current)
-			return nil
+			return skipArchiveWalkEntry(current, entry, true)
 		case archiveWalkSkipSpecial:
 			// A FIFO, socket, or device already visible here is not opened.
-			logTaskArchiveSkipSpecial(current)
-			return nil
+			return skipArchiveWalkEntry(current, entry, false)
 		case archiveWalkDir:
 			return writeTaskArchiveHeader(w, info, relative)
 		}
 		if taskArchiveBeforeOpen != nil {
 			taskArchiveBeforeOpen(current)
 		}
-		input, info, err := openTaskArchiveRegular(current)
+		input, opened, err := openTaskArchiveRegular(current)
 		if err != nil {
 			if errors.Is(err, errTaskArchiveSkipSymlink) {
-				logTaskArchiveSkipSymlink(current)
-				return nil
+				return skipArchiveWalkEntry(current, entry, true)
 			}
 			if errors.Is(err, errTaskArchiveSkipSpecial) {
-				logTaskArchiveSkipSpecial(current)
-				return nil
+				return skipArchiveWalkEntry(current, entry, false)
 			}
 			return err
 		}
-		return storeOpenedTaskArchiveFile(w, input, info, relative, originalSize)
+		if err := storeOpenedTaskArchiveFile(w, input, opened, relative, originalSize); err != nil {
+			return err
+		}
+		// The listing said this was a directory. WalkDir would still ReadDir
+		// it, but the replacement is a file and has already been archived.
+		if entry.IsDir() {
+			return fs.SkipDir
+		}
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return recheckArchiveSkipPaths()
+}
+
+func skipArchiveWalkEntry(path string, entry fs.DirEntry, symlink bool) error {
+	if err := noteSkippedArchivePath(path); err != nil {
+		return err
+	}
+	if symlink {
+		logTaskArchiveSkipSymlink(path)
+	} else {
+		logTaskArchiveSkipSpecial(path)
+	}
+	// A listed directory that is now a symlink or special file must not be
+	// descended into. WalkDir uses the cached directory bit.
+	if entry.IsDir() {
+		return fs.SkipDir
+	}
+	return nil
 }

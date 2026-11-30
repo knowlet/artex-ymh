@@ -53,6 +53,8 @@ func openTaskArchiveRegular(path string) (*os.File, fs.FileInfo, error) {
 		switch tag {
 		case windows.IO_REPARSE_TAG_SYMLINK, windows.IO_REPARSE_TAG_MOUNT_POINT:
 			return nil, nil, errTaskArchiveSkipSymlink
+		case archiveReparseTagAFUnix:
+			return nil, nil, errTaskArchiveSkipSpecial
 		default:
 			return nil, nil, &os.PathError{Op: "open", Path: path, Err: errTaskArchiveReparsePoint}
 		}

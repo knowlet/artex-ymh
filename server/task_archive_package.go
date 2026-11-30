@@ -182,6 +182,7 @@ func (s *taskArchiveFileStage) applyMoves() error {
 }
 
 func (s *taskArchiveFileStage) rollback() error {
+	resetArchiveSkipState()
 	if s == nil || s.done {
 		return nil
 	}
@@ -223,6 +224,13 @@ func (s *taskArchiveFileStage) commit() error {
 	if s == nil || s.done {
 		return nil
 	}
+	// RemoveAll deletes every name left out of the archive. A skipped FIFO can
+	// be replaced by a regular file after it was confirmed. Recheck before
+	// deleting, and leave the tree in place when a name changed.
+	if err := recheckArchiveSkipPaths(); err != nil {
+		return err
+	}
+	resetArchiveSkipState()
 	s.done = true
 	return os.RemoveAll(s.root)
 }
@@ -524,8 +532,10 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 // not store the entry, so a successful archive would let stage.commit delete
 // it. errTaskArchiveReplacedByDirectory is a listed file that opened as a
 // directory. errTaskArchiveTypeChanged is a listed special file or symlink
-// whose type is no longer that special file or symlink. errTaskArchiveReparsePoint
-// is a Windows reparse tag the archive cannot store.
+// whose type changed, including a confirmed skip that is no longer that type
+// before the staged tree is removed. errTaskArchiveReparsePoint is a Windows
+// reparse tag the archive cannot store. An AF_UNIX reparse tag is a socket
+// and is skipped.
 var (
 	errTaskArchiveSkipSymlink         = errors.New("task archive symlink")
 	errTaskArchiveSkipSpecial         = errors.New("task archive non-regular file")
@@ -556,9 +566,10 @@ func storeOpenedTaskArchiveFile(w *tar.Writer, input io.ReadCloser, info fs.File
 	return errors.Join(copyErr, input.Close())
 }
 
-// taskArchiveBeforeOpen, if set, runs after a non-directory path has been
-// listed as a regular file and before that entry is opened. Tests replace the
-// file in that window. Production leaves it nil.
+// taskArchiveBeforeOpen, if set, runs after a path has been classified as a
+// regular file and before that file is opened. The classification is the
+// directory listing or a later fstatat of a listed special file. Tests replace
+// the file in that window. Production leaves it nil.
 var taskArchiveBeforeOpen func(path string)
 
 func writeTaskArchiveHeader(w *tar.Writer, info fs.FileInfo, relative string) error {
@@ -571,6 +582,12 @@ func writeTaskArchiveHeader(w *tar.Writer, info fs.FileInfo, relative string) er
 }
 
 func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
+	resetArchiveSkipState()
+	defer func() {
+		if err != nil {
+			resetArchiveSkipState()
+		}
+	}()
 	if snapshot == nil {
 		return 0, 0, "", errors.New("nil task archive snapshot")
 	}

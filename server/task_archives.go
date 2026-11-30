@@ -213,6 +213,12 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		}()
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_database", 78)
+	// The walk rechecks skipped names after the last sibling is copied. Check
+	// them again here, before the archive row is committed, so a replacement
+	// made while the package was finished still rolls the workspace back.
+	if err := recheckArchiveSkipPaths(); err != nil {
+		return err
+	}
 	if err := s.m.pg.CompleteTaskArchive(job.ID, snapshot, archivePath, checksum, originalSize, compressedSize); err != nil {
 		return err
 	}
