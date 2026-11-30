@@ -22,20 +22,22 @@ var ErrAdvisoryTooLarge = errors.New("approval snapshot exceeds advisory limit")
 // ApprovalAdvisory stores only the latest attempt. LeaseID is internal ownership,
 // not an authorization token, and must be omitted by the API response view.
 type ApprovalAdvisory struct {
-	Version           string                 `json:"version"`
-	State             string                 `json:"state"`
-	Trigger           string                 `json:"trigger,omitempty"` // manual|auto
-	Fingerprint       string                 `json:"fingerprint"`
-	ActionFingerprint string                 `json:"action_fingerprint"`
-	ProfileID         int64                  `json:"profile_id"`
-	Model             string                 `json:"model"`
-	ProfileVersion    string                 `json:"profile_version"`
-	StartedAt         time.Time              `json:"started_at"`
-	FinishedAt        *time.Time             `json:"finished_at,omitempty"`
-	LeaseUntil        time.Time              `json:"lease_until"`
-	LeaseID           string                 `json:"lease_id"`
-	ErrorCode         string                 `json:"error_code,omitempty"`
-	Result            *approvalreview.Result `json:"result,omitempty"`
+	Version           string                           `json:"version"`
+	State             string                           `json:"state"`
+	Trigger           string                           `json:"trigger,omitempty"` // manual|auto
+	Fingerprint       string                           `json:"fingerprint"`
+	ActionFingerprint string                           `json:"action_fingerprint"`
+	ProfileID         int64                            `json:"profile_id"`
+	Model             string                           `json:"model"`
+	Provider          string                           `json:"provider,omitempty"`
+	ProfileVersion    string                           `json:"profile_version"`
+	StartedAt         time.Time                        `json:"started_at"`
+	FinishedAt        *time.Time                       `json:"finished_at,omitempty"`
+	LeaseUntil        time.Time                        `json:"lease_until"`
+	LeaseID           string                           `json:"lease_id"`
+	ErrorCode         string                           `json:"error_code,omitempty"`
+	Result            *approvalreview.Result           `json:"result,omitempty"`
+	Decision          *approvalreview.DecisionMetadata `json:"decision,omitempty"`
 }
 
 // ApprovalAdvisorySource excludes conversation history, execution output and
@@ -143,6 +145,7 @@ func (d *DB) ClaimApprovalAdvisory(ctx context.Context, id int64, attempt Approv
 	attempt.StartedAt, attempt.LeaseUntil = now.UTC(), now.Add(duration+30*time.Second).UTC()
 	attempt.LeaseID = hex.EncodeToString(nonce[:])
 	attempt.FinishedAt, attempt.Result, attempt.ErrorCode = nil, nil, ""
+	attempt.Decision = nil
 	if err := writeApprovalAdvisory(ctx, tx, id, attempt); err != nil {
 		return nil, false, err
 	}
@@ -169,6 +172,12 @@ func writeApprovalAdvisory(ctx context.Context, tx *sql.Tx, id int64, a Approval
 // replaced attempts cannot publish a result. A settled or edited approval is
 // marked stale, with no result presented as a current recommendation.
 func (d *DB) FinishApprovalAdvisory(ctx context.Context, id int64, lease string, result *approvalreview.Result, errorCode string, stale bool) (bool, error) {
+	return d.FinishApprovalAdvisoryWithDecision(ctx, id, lease, result, nil, errorCode, stale)
+}
+
+// FinishApprovalAdvisoryWithDecision persists a System One classification and its
+// probabilities in the same lease-protected write as the advisory result.
+func (d *DB) FinishApprovalAdvisoryWithDecision(ctx context.Context, id int64, lease string, result *approvalreview.Result, decision *approvalreview.DecisionMetadata, errorCode string, stale bool) (bool, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -188,6 +197,7 @@ func (d *DB) FinishApprovalAdvisory(ctx context.Context, id int64, lease string,
 	}
 	a.FinishedAt = &now
 	a.Result = nil
+	a.Decision = nil
 	switch {
 	case stale || src.Status != "pending" || src.Fingerprint() != a.ActionFingerprint:
 		a.State, a.ErrorCode = "stale", "snapshot_changed"
@@ -210,6 +220,17 @@ func (d *DB) FinishApprovalAdvisory(ctx context.Context, id int64, lease string,
 		valid, err := approvalreview.Parse(string(raw))
 		if err != nil {
 			return false, err
+		}
+		if a.Provider == "system_one" {
+			if err := approvalreview.ValidateDecisionMetadata(decision); err != nil {
+				return false, err
+			}
+			if decision.Risk.Choice != valid.Risk || decision.Recommendation.Choice != valid.Recommendation {
+				return false, errors.New("advisory classification does not match result")
+			}
+			a.Decision = decision
+		} else if decision != nil {
+			return false, errors.New("unexpected advisory classification")
 		}
 		a.State, a.Result, a.ErrorCode = "succeeded", &valid, ""
 	}

@@ -38,10 +38,15 @@ type Input struct {
 	Policy         json.RawMessage `json:"policy"`
 	ProfileID      int64           `json:"profile_id"`
 	ProfileVersion string          `json:"profile_version"`
+	Provider       string          `json:"provider,omitempty"`
 }
 
 func (in Input) Encode() ([]byte, string, error) {
-	if in.PendingID <= 0 || in.ProfileID <= 0 || strings.TrimSpace(in.Tool) == "" || !json.Valid(in.Arguments) || !json.Valid(in.Policy) {
+	validProfile := (in.Provider == "" || in.Provider == "llm") && in.ProfileID > 0
+	if in.Provider == "system_one" {
+		validProfile = in.ProfileID == 0 && in.ProfileVersion != ""
+	}
+	if in.PendingID <= 0 || !validProfile || strings.TrimSpace(in.Tool) == "" || !json.Valid(in.Arguments) || !json.Valid(in.Policy) {
 		return nil, "", errors.New("invalid advisory input")
 	}
 	envelope := struct {

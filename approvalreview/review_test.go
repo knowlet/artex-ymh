@@ -60,3 +60,28 @@ func TestApprovalAdvisoryFingerprint(t *testing.T) {
 		t.Fatal("oversized input accepted")
 	}
 }
+
+func TestApprovalAdvisoryProviderSnapshot(t *testing.T) {
+	in := Input{PendingID: 1, Tool: "Read", Arguments: json.RawMessage(`{"path":"fixture"}`),
+		Policy: json.RawMessage(`{}`), ProfileVersion: "revision-1", Provider: "system_one"}
+	_, first, err := in.Encode()
+	if err != nil {
+		t.Fatal("System One incorrectly requires a chat profile", err)
+	}
+	in.ProfileVersion = "revision-2"
+	if _, second, err := in.Encode(); err != nil || first == second {
+		t.Fatal("System One configuration revision is not bound to the snapshot", err)
+	}
+	for _, mutate := range []func(*Input){
+		func(in *Input) { in.ProfileID = 1 },
+		func(in *Input) { in.ProfileVersion = "" },
+		func(in *Input) { in.Provider = "llm" },
+		func(in *Input) { in.Provider = "unknown" },
+	} {
+		invalid := in
+		mutate(&invalid)
+		if _, _, err := invalid.Encode(); err == nil {
+			t.Fatal("invalid model selection accepted")
+		}
+	}
+}
