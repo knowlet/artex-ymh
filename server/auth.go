@@ -264,16 +264,18 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 // ---------- refresh token(随机 32 字节,哈希存 settings) ----------
 
 // isSSERequest restricts URL capabilities to the application's read-only streams.
-// Keep this allowlist in sync with the registered EventSource routes.
 func isSSERequest(r *http.Request) bool {
-	if r.Method != http.MethodGet {
-		return false
-	}
-	switch r.URL.Path {
+	return r.Method == http.MethodGet && isSSEPath(r.URL.Path)
+}
+
+// isSSEPath is shared with the local dev CORS exception. Keep this allowlist
+// in sync with the registered EventSource routes.
+func isSSEPath(path string) bool {
+	switch path {
 	case "/api/logs/stream", "/api/update/stream", "/api/exploration/activity/stream":
 		return true
 	}
-	parts := strings.Split(r.URL.Path, "/")
+	parts := strings.Split(path, "/")
 	return len(parts) == 5 && parts[1] == "api" && parts[2] == "side-questions" && parts[3] != "" && parts[4] == "events"
 }
 

@@ -175,7 +175,7 @@ async function httpInner<T>(path: string, init: RequestInit | undefined, retried
 // Dev (next dev): SSE must NOT go through the Next.js `/api` rewrite — that proxy
 // buffers the streamed response, so event frames never reach the browser (the
 // EventSource opens but receives 0 messages). So in dev only we connect straight
-// to the Go backend on :8787, whose CORS is open.
+// to the Go backend on :8787, which permits loopback dev origins on SSE routes.
 //
 // Override either default with NEXT_PUBLIC_SSE_BASE (set it to "" to force same-origin).
 // 凭据(F6):先 POST /api/sse-ticket(走 /api 代理,带 Authorization 头)换 60s
