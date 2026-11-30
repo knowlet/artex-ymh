@@ -13,7 +13,10 @@ import (
 // descriptor instead; this build has no openat. A listed file that opens as a
 // directory still fails the archive. Reparse tags are resolved before a
 // directory is descended and before a non-regular file is skipped.
-func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) error {
+func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64, skips *archiveSkipJournal) error {
+	if skips == nil {
+		return errors.New("nil task archive skip journal")
+	}
 	err := filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -29,7 +32,7 @@ func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) 
 		action, err := nonUnixArchiveAction(current, entry.IsDir(), info.Mode())
 		if err != nil {
 			if errors.Is(err, errTaskArchiveSkipSymlink) {
-				return skipArchiveWalkEntry(current, entry, true)
+				return skipArchiveWalkEntry(current, entry, true, skips)
 			}
 			return err
 		}
@@ -37,10 +40,10 @@ func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) 
 		case archiveWalkSkipSymlink:
 			// 归档格式端到端只支持普通文件与目录（解包端对其它类型直接报错），
 			// 无法还原符号链接。跳过而非整包失败：不读取链接目标，也不写入 symlink 条目。
-			return skipArchiveWalkEntry(current, entry, true)
+			return skipArchiveWalkEntry(current, entry, true, skips)
 		case archiveWalkSkipSpecial:
 			// A FIFO, socket, or device already visible here is not opened.
-			return skipArchiveWalkEntry(current, entry, false)
+			return skipArchiveWalkEntry(current, entry, false, skips)
 		case archiveWalkDir:
 			return writeTaskArchiveHeader(w, info, relative)
 		}
@@ -50,10 +53,10 @@ func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) 
 		input, opened, err := openTaskArchiveRegular(current)
 		if err != nil {
 			if errors.Is(err, errTaskArchiveSkipSymlink) {
-				return skipArchiveWalkEntry(current, entry, true)
+				return skipArchiveWalkEntry(current, entry, true, skips)
 			}
 			if errors.Is(err, errTaskArchiveSkipSpecial) {
-				return skipArchiveWalkEntry(current, entry, false)
+				return skipArchiveWalkEntry(current, entry, false, skips)
 			}
 			return err
 		}
@@ -70,11 +73,11 @@ func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) 
 	if err != nil {
 		return err
 	}
-	return recheckArchiveSkipPaths()
+	return verifyArchiveSkipJournal(payloadDir, skips)
 }
 
-func skipArchiveWalkEntry(path string, entry fs.DirEntry, symlink bool) error {
-	if err := noteSkippedArchivePath(path); err != nil {
+func skipArchiveWalkEntry(path string, entry fs.DirEntry, symlink bool, skips *archiveSkipJournal) error {
+	if err := recordSkippedArchivePath(path, skips); err != nil {
 		return err
 	}
 	if symlink {

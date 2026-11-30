@@ -3,6 +3,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -100,7 +101,7 @@ func TestTaskArchiveRechecksListedSpecial(t *testing.T) {
 		}
 		archive := filepath.Join(t.TempDir(), "archive.tar.zst")
 		snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
-		_, err := writeTaskArchiveWithin(t, archive, payload, snapshot)
+		_, _, err := writeTaskArchiveWithin(t, archive, payload, snapshot)
 		if swapErr != nil {
 			t.Fatalf("swap fifo for socket: %v", swapErr)
 		}
@@ -135,7 +136,7 @@ func archiveAfterListedFIFOSwap(t *testing.T, swap func(victim string)) (string,
 	}
 	archive := filepath.Join(t.TempDir(), "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
-	checksum, err := writeTaskArchiveWithin(t, archive, payload, snapshot)
+	checksum, _, err := writeTaskArchiveWithin(t, archive, payload, snapshot)
 	return archive, checksum, err
 }
 
@@ -186,7 +187,7 @@ func TestTaskArchiveFailsOnCloudReparseTag(t *testing.T) {
 	}
 	archivePath := taskArchivePath(dataDir, 1, taskID)
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: 7}
-	_, err = writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot)
+	_, _, err = writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot)
 	if err != nil {
 		if rbErr := stage.rollback(); rbErr != nil {
 			t.Fatalf("archive: %v; rollback: %v", err, rbErr)
@@ -252,7 +253,7 @@ func TestTaskArchiveRestoresPathBeyondPATHMAX(t *testing.T) {
 	archive := filepath.Join(t.TempDir(), "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
 	fdsBefore := openFDCount()
-	checksum, err := writeTaskArchiveWithin(t, archive, payload, snapshot)
+	checksum, _, err := writeTaskArchiveWithin(t, archive, payload, snapshot)
 	if err != nil {
 		t.Fatalf("archive: %v", err)
 	}
@@ -418,7 +419,7 @@ func TestTaskArchiveFailsWhenSkippedFIFOBecomesFileDuringLaterSibling(t *testing
 	archivePath := taskArchivePath(dataDir, 1, taskID)
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: 7}
 	fdsBefore := openFDCount()
-	_, err = writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot)
+	_, _, err = writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot)
 	if err != nil {
 		if rbErr := stage.rollback(); rbErr != nil {
 			t.Fatalf("archive: %v; rollback: %v", err, rbErr)
@@ -443,7 +444,9 @@ func TestTaskArchiveFailsWhenSkippedFIFOBecomesFileDuringLaterSibling(t *testing
 }
 
 // TestTaskArchiveCommitPreservesSkippedNameThatChanged replaces a skipped FIFO
-// after the package has been written. commit must not RemoveAll that tree.
+// after the package is written and before the archive row is committed. The
+// check fails and records an unverified journal. Startup recovery of a ready
+// archive must leave that tree in place, and rollback restores the replacement.
 func TestTaskArchiveCommitPreservesSkippedNameThatChanged(t *testing.T) {
 	dataDir := t.TempDir()
 	taskID := "42"
@@ -463,7 +466,8 @@ func TestTaskArchiveCommitPreservesSkippedNameThatChanged(t *testing.T) {
 	}
 	archivePath := taskArchivePath(dataDir, 1, taskID)
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: 7}
-	if _, err := writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot); err != nil {
+	_, skips, err := writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot)
+	if err != nil {
 		t.Fatal(err)
 	}
 	staged := filepath.Join(stage.payload, "files", "tasks", taskID, "a-victim.fifo")
@@ -473,15 +477,28 @@ func TestTaskArchiveCommitPreservesSkippedNameThatChanged(t *testing.T) {
 	if err := os.WriteFile(staged, []byte("kept-after"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := stage.commit(); !errors.Is(err, errTaskArchiveTypeChanged) {
-		t.Fatalf("commit error = %v, want the skipped FIFO left in place", err)
+	// The check runs before the archive row is committed. A replacement here
+	// fails the archive and the stage stays until rollback restores it.
+	if err := stage.sealSkips(skips); !errors.Is(err, errTaskArchiveTypeChanged) {
+		t.Fatalf("seal error = %v, want the skipped FIFO replaced by a file", err)
 	}
-	if _, err := os.Lstat(stage.root); err != nil {
-		t.Fatalf("staging root after the refused delete: %v", err)
+	raw, err := os.ReadFile(filepath.Join(stage.root, "journal.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var journal archiveStageJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		t.Fatal(err)
+	}
+	if journal.Skips == nil || journal.Skips.Verified {
+		t.Fatalf("skip journal = %+v, want an unverified record", journal.Skips)
+	}
+	if err := recoverTaskArchiveStages(dataDir, readyArchiveLookup{}); err != nil {
+		t.Fatal(err)
 	}
 	got, err := os.ReadFile(staged)
 	if err != nil || string(got) != "kept-after" {
-		t.Fatalf("staged replacement = %q, %v", got, err)
+		t.Fatalf("staged replacement after recovery = %q, %v", got, err)
 	}
 	if err := stage.rollback(); err != nil {
 		t.Fatal(err)
@@ -533,11 +550,123 @@ func TestTaskArchiveTypeChangesAfterRecheckedRegularOpen(t *testing.T) {
 	}
 	archive := filepath.Join(t.TempDir(), "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
-	_, err := writeTaskArchiveWithin(t, archive, payload, snapshot)
+	_, _, err := writeTaskArchiveWithin(t, archive, payload, snapshot)
 	if swapErr != nil {
 		t.Fatalf("replace rechecked file with a socket: %v", swapErr)
 	}
 	if !errors.Is(err, errTaskArchiveTypeChanged) {
 		t.Fatalf("archive error = %v, want a type change after the recheck", err)
+	}
+}
+
+func TestTaskArchiveSkipFollowsRenamedParent(t *testing.T) {
+	payload := t.TempDir()
+	dir := filepath.Join(payload, "dir")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "a.fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(payload, "keep.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "archive.tar.zst")
+	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
+	_, skips, err := writeTaskArchiveWithin(t, archive, payload, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(skips.Entries) != 1 || skips.Entries[0].Name != "a.fifo" {
+		t.Fatalf("skips = %+v", skips.Entries)
+	}
+	renamed := filepath.Join(payload, "renamed")
+	if err := os.Rename(dir, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyArchiveSkipJournal(payload, skips); err != nil {
+		t.Fatalf("renamed parent: %v", err)
+	}
+	fifo := filepath.Join(renamed, "a.fifo")
+	if err := os.Remove(fifo); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fifo, []byte("replaced"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(payload, "dir", "a.fifo")); !os.IsNotExist(err) {
+		t.Fatalf("old path after rename: %v", err)
+	}
+	if err := verifyArchiveSkipJournal(payload, skips); !errors.Is(err, errTaskArchiveTypeChanged) {
+		t.Fatalf("verify after replacement under the renamed parent = %v", err)
+	}
+}
+
+func TestTaskArchiveSkipMissingParentIsNotUnchanged(t *testing.T) {
+	payload := t.TempDir()
+	dir := filepath.Join(payload, "dir")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "a.fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "archive.tar.zst")
+	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
+	_, skips, err := writeTaskArchiveWithin(t, archive, payload, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "dir")
+	if err := os.Rename(dir, outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyArchiveSkipJournal(payload, skips); !errors.Is(err, errTaskArchiveSkipUnverified) {
+		t.Fatalf("verify with the parent outside the stage = %v", err)
+	}
+}
+
+func TestTaskArchiveKeepsVerifiedSkipThroughCleanup(t *testing.T) {
+	dataDir := t.TempDir()
+	taskID := "42"
+	taskDir := filepath.Join(dataDir, "tasks", taskID)
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(taskDir, "a.fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "keep.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskArchiveFiles(dataDir, 1, taskID, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archivePath := taskArchivePath(dataDir, 1, taskID)
+	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: 7}
+	_, skips, err := writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.sealSkips(skips); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(stage.payload, "files", "tasks", taskID, "a.fifo")
+	if err := os.Remove(staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("after-seal"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverTaskArchiveStages(dataDir, readyArchiveLookup{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(staged)
+	if err != nil || string(got) != "after-seal" {
+		t.Fatalf("replacement after commit and recovery = %q, %v", got, err)
 	}
 }

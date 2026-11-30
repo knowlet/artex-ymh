@@ -36,7 +36,10 @@ type archiveDirFrame struct {
 // Each child is opened with openat and O_NOFOLLOW relative to the directory
 // that was listed. O_NOFOLLOW on a path open covers only the final component,
 // so a parent replaced by a symlink would otherwise redirect the copy.
-func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) error {
+func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64, skips *archiveSkipJournal) error {
+	if skips == nil {
+		return errors.New("nil task archive skip journal")
+	}
 	fd, err := openArchiveRoot(payloadDir)
 	if err != nil {
 		return err
@@ -48,11 +51,16 @@ func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) 
 	}
 	frames := []archiveDirFrame{{fd: fd, path: payloadDir, entries: entries}}
 	defer func() { closeArchiveFrames(frames) }()
-	defer closeArchiveSkipFDs()
 	for len(frames) > 0 {
 		last := len(frames) - 1
 		if frames[last].index >= len(frames[last].entries) {
+			// Every skipped name in this directory shares the frame descriptor.
+			// It is closed here, before the next directory is entered, so the
+			// walk does not keep one descriptor per name or per directory.
 			fd := frames[last].fd
+			if err := recheckSkipEntries(fd, skips); err != nil {
+				return err
+			}
 			frames[last].fd = -1
 			frames = frames[:last]
 			_ = unix.Close(fd)
@@ -61,7 +69,7 @@ func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) 
 		entry := frames[last].entries[frames[last].index]
 		frames[last].index++
 		parent := frames[last]
-		next, err := archiveListedEntry(w, parent.fd, parent.path, parent.rel, entry, originalSize)
+		next, err := archiveListedEntry(w, parent.fd, parent.path, parent.rel, entry, originalSize, skips)
 		if err != nil {
 			return err
 		}
@@ -69,12 +77,7 @@ func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) 
 			frames = append(frames, *next)
 		}
 	}
-	// A FIFO confirmed above can be replaced while a later sibling is copied.
-	// The directory descriptors recorded at the skip are still open here.
-	if err := recheckArchiveSkipFDs(); err != nil {
-		return err
-	}
-	return recheckArchiveSkipPaths()
+	return verifyArchiveSkipJournal(payloadDir, skips)
 }
 
 func closeArchiveFrames(frames []archiveDirFrame) {
@@ -86,7 +89,7 @@ func closeArchiveFrames(frames []archiveDirFrame) {
 	}
 }
 
-func archiveListedEntry(w *tar.Writer, dirfd int, parentPath, parentRel string, entry fs.DirEntry, originalSize *int64) (*archiveDirFrame, error) {
+func archiveListedEntry(w *tar.Writer, dirfd int, parentPath, parentRel string, entry fs.DirEntry, originalSize *int64, skips *archiveSkipJournal) (*archiveDirFrame, error) {
 	name := entry.Name()
 	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
 		return nil, fmt.Errorf("task archive entry %q has an invalid name", name)
@@ -108,7 +111,7 @@ func archiveListedEntry(w *tar.Writer, dirfd int, parentPath, parentRel string, 
 		// stage.commit delete a file that never entered the archive.
 		if err := archiveReparseError(path); err != nil {
 			if errors.Is(err, errTaskArchiveSkipSymlink) || errors.Is(err, errTaskArchiveSkipSpecial) {
-				if noteErr := rememberSkippedName(dirfd, name, path); noteErr != nil {
+				if noteErr := rememberSkippedName(dirfd, name, path, skips); noteErr != nil {
 					return nil, noteErr
 				}
 				if errors.Is(err, errTaskArchiveSkipSymlink) {
@@ -120,24 +123,24 @@ func archiveListedEntry(w *tar.Writer, dirfd int, parentPath, parentRel string, 
 			}
 			return nil, err
 		}
-		return refreshSkippedEntry(w, dirfd, name, path, rel, entry, originalSize)
+		return refreshSkippedEntry(w, dirfd, name, path, rel, entry, originalSize, skips)
 	case archiveKindDirectory:
-		return openArchiveDirectory(w, dirfd, name, path, rel)
+		return openArchiveDirectory(w, dirfd, name, path, rel, skips)
 	default:
 		// The listing and the open are different lookups. A process that kept
 		// its cwd after staging can swap this name before openat.
 		if taskArchiveBeforeOpen != nil {
 			taskArchiveBeforeOpen(path)
 		}
-		return nil, archiveRegularChild(w, dirfd, name, path, rel, originalSize, false)
+		return nil, archiveRegularChild(w, dirfd, name, path, rel, originalSize, false, skips)
 	}
 }
 
-func openArchiveDirectory(w *tar.Writer, dirfd int, name, path, rel string) (*archiveDirFrame, error) {
+func openArchiveDirectory(w *tar.Writer, dirfd int, name, path, rel string, skips *archiveSkipJournal) (*archiveDirFrame, error) {
 	fd, err := openatArchive(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC)
 	if err != nil {
 		if openFailedAsSymlink(dirfd, name, err) {
-			if noteErr := rememberSkippedName(dirfd, name, path); noteErr != nil {
+			if noteErr := rememberSkippedName(dirfd, name, path, skips); noteErr != nil {
 				return nil, noteErr
 			}
 			logTaskArchiveSkipSymlink(path)
@@ -166,10 +169,10 @@ func openArchiveDirectory(w *tar.Writer, dirfd int, name, path, rel string) (*ar
 	return &archiveDirFrame{fd: fd, path: path, rel: rel, entries: entries}, nil
 }
 
-func archiveRegularChild(w *tar.Writer, dirfd int, name, path, rel string, originalSize *int64, recheckedRegular bool) error {
+func archiveRegularChild(w *tar.Writer, dirfd int, name, path, rel string, originalSize *int64, recheckedRegular bool, skips *archiveSkipJournal) error {
 	fd, err := openatArchive(dirfd, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOFOLLOW)
 	if err != nil {
-		return classifyRegularOpenError(dirfd, name, path, err, recheckedRegular)
+		return classifyRegularOpenError(dirfd, name, path, err, recheckedRegular, skips)
 	}
 	info, err := fileInfoFromFD(fd, path)
 	if err != nil {
@@ -190,7 +193,7 @@ func archiveRegularChild(w *tar.Writer, dirfd int, name, path, rel string, origi
 		if recheckedRegular {
 			return &os.PathError{Op: "open", Path: path, Err: errTaskArchiveTypeChanged}
 		}
-		if noteErr := rememberSkippedName(dirfd, name, path); noteErr != nil {
+		if noteErr := rememberSkippedName(dirfd, name, path, skips); noteErr != nil {
 			return noteErr
 		}
 		logTaskArchiveSkipSpecial(path)
@@ -210,13 +213,13 @@ func archiveRegularChild(w *tar.Writer, dirfd int, name, path, rel string, origi
 	return storeOpenedTaskArchiveFile(w, file, info, rel, originalSize)
 }
 
-func classifyRegularOpenError(dirfd int, name, path string, err error, recheckedRegular bool) error {
+func classifyRegularOpenError(dirfd int, name, path string, err error, recheckedRegular bool, skips *archiveSkipJournal) error {
 	switch {
 	case openFailedAsSymlink(dirfd, name, err):
 		if recheckedRegular {
 			return &os.PathError{Op: "openat", Path: path, Err: errTaskArchiveTypeChanged}
 		}
-		if noteErr := rememberSkippedName(dirfd, name, path); noteErr != nil {
+		if noteErr := rememberSkippedName(dirfd, name, path, skips); noteErr != nil {
 			return noteErr
 		}
 		logTaskArchiveSkipSymlink(path)
@@ -228,7 +231,7 @@ func classifyRegularOpenError(dirfd int, name, path string, err error, rechecked
 		if recheckedRegular {
 			return &os.PathError{Op: "openat", Path: path, Err: errTaskArchiveTypeChanged}
 		}
-		if noteErr := rememberSkippedName(dirfd, name, path); noteErr != nil {
+		if noteErr := rememberSkippedName(dirfd, name, path, skips); noteErr != nil {
 			return noteErr
 		}
 		logTaskArchiveSkipSpecial(path)
@@ -243,7 +246,7 @@ func classifyRegularOpenError(dirfd int, name, path string, err error, rechecked
 			if recheckedRegular {
 				return &os.PathError{Op: "openat", Path: path, Err: errTaskArchiveTypeChanged}
 			}
-			if noteErr := rememberSkippedStat(dirfd, name, path, &st); noteErr != nil {
+			if noteErr := rememberSkippedStat(dirfd, name, path, &st, skips); noteErr != nil {
 				return noteErr
 			}
 			logTaskArchiveSkipSpecial(path)
@@ -267,16 +270,16 @@ func openFailedAsSymlink(dirfd int, name string, err error) bool {
 // it out. The listing type is only kept when fstatat reports that same type.
 // A regular file or a directory is archived from this stat; any other change
 // fails the archive.
-func refreshSkippedEntry(w *tar.Writer, dirfd int, name, path, rel string, entry fs.DirEntry, originalSize *int64) (*archiveDirFrame, error) {
+func refreshSkippedEntry(w *tar.Writer, dirfd int, name, path, rel string, entry fs.DirEntry, originalSize *int64, skips *archiveSkipJournal) (*archiveDirFrame, error) {
 	var st unix.Stat_t
 	if err := fstatatNoFollow(dirfd, name, &st); err != nil {
 		return nil, &os.PathError{Op: "fstatat", Path: path, Err: err}
 	}
 	if specialTypeUnchanged(&st, entry.Type()) {
-		// The name is remembered and fstatat'd again after later siblings are
-		// copied. A process that kept its cwd can replace a confirmed FIFO
-		// while that copy is running, and the walk would otherwise not return.
-		if err := rememberSkippedStat(dirfd, name, path, &st); err != nil {
+		// The directory descriptor stays open until this directory's entries are
+		// done, including a later sibling that can replace a confirmed FIFO.
+		// The name is checked again on that descriptor before it is closed.
+		if err := rememberSkippedStat(dirfd, name, path, &st, skips); err != nil {
 			return nil, err
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
@@ -295,9 +298,9 @@ func refreshSkippedEntry(w *tar.Writer, dirfd int, name, path, rel string, entry
 		if taskArchiveBeforeOpen != nil {
 			taskArchiveBeforeOpen(path)
 		}
-		return nil, archiveRegularChild(w, dirfd, name, path, rel, originalSize, true)
+		return nil, archiveRegularChild(w, dirfd, name, path, rel, originalSize, true, skips)
 	case unix.S_IFDIR:
-		return openArchiveDirectory(w, dirfd, name, path, rel)
+		return openArchiveDirectory(w, dirfd, name, path, rel, skips)
 	default:
 		return nil, &os.PathError{Op: "open", Path: path, Err: errTaskArchiveTypeChanged}
 	}
@@ -429,116 +432,6 @@ func readDirFD(fd int, name string) ([]fs.DirEntry, error) {
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	return entries, nil
-}
-
-// archiveSkipFD is a skipped name plus a CLOEXEC duplicate of the directory
-// descriptor it was confirmed in. The original directory fd is closed when
-// that frame is popped, which is before later siblings finish copying.
-type archiveSkipFD struct {
-	dirfd int
-	name  string
-	path  string
-	kind  uint32
-}
-
-var archiveSkipFDs []archiveSkipFD
-
-func resetArchiveSkipState() {
-	closeArchiveSkipFDs()
-	resetArchiveSkipPaths()
-}
-
-func closeArchiveSkipFDs() {
-	for i := range archiveSkipFDs {
-		if archiveSkipFDs[i].dirfd >= 0 {
-			_ = unix.Close(archiveSkipFDs[i].dirfd)
-			archiveSkipFDs[i].dirfd = -1
-		}
-	}
-	archiveSkipFDs = nil
-}
-
-func archivePathRecheckSkipped(err error) bool {
-	// Lstat of a skipped name longer than PATH_MAX returns ENAMETOOLONG.
-	// fstatat on the directory descriptor already checked that name before
-	// the walk returned. This error is not evidence the type changed.
-	return errors.Is(err, unix.ENAMETOOLONG)
-}
-
-func rememberSkippedStat(dirfd int, name, path string, st *unix.Stat_t) error {
-	dup, err := dupFD(dirfd)
-	if err != nil {
-		return err
-	}
-	archiveSkipFDs = append(archiveSkipFDs, archiveSkipFD{
-		dirfd: dup,
-		name:  name,
-		path:  path,
-		kind:  uint32(st.Mode & unix.S_IFMT),
-	})
-	rememberArchiveSkip(path, unixStatType(st))
-	return nil
-}
-
-func rememberSkippedName(dirfd int, name, path string) error {
-	var st unix.Stat_t
-	if err := fstatatNoFollow(dirfd, name, &st); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			rememberMissingArchiveSkip(path)
-			return nil
-		}
-		return &os.PathError{Op: "fstatat", Path: path, Err: err}
-	}
-	switch st.Mode & unix.S_IFMT {
-	case unix.S_IFREG:
-		return &os.PathError{Op: "open", Path: path, Err: errTaskArchiveTypeChanged}
-	case unix.S_IFDIR:
-		return errTaskArchiveDirectory(path)
-	default:
-		return rememberSkippedStat(dirfd, name, path, &st)
-	}
-}
-
-func recheckArchiveSkipFDs() error {
-	for _, sk := range archiveSkipFDs {
-		var st unix.Stat_t
-		err := fstatatNoFollow(sk.dirfd, sk.name, &st)
-		if err != nil {
-			if errors.Is(err, unix.ENOENT) {
-				continue
-			}
-			return &os.PathError{Op: "fstatat", Path: sk.path, Err: err}
-		}
-		if uint32(st.Mode&unix.S_IFMT) == sk.kind {
-			continue
-		}
-		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-			return errTaskArchiveDirectory(sk.path)
-		}
-		return &os.PathError{Op: "open", Path: sk.path, Err: errTaskArchiveTypeChanged}
-	}
-	return nil
-}
-
-func unixStatType(st *unix.Stat_t) fs.FileMode {
-	switch st.Mode & unix.S_IFMT {
-	case unix.S_IFIFO:
-		return fs.ModeNamedPipe
-	case unix.S_IFCHR:
-		return fs.ModeDevice | fs.ModeCharDevice
-	case unix.S_IFDIR:
-		return fs.ModeDir
-	case unix.S_IFBLK:
-		return fs.ModeDevice
-	case unix.S_IFLNK:
-		return fs.ModeSymlink
-	case unix.S_IFSOCK:
-		return fs.ModeSocket
-	case unix.S_IFREG:
-		return 0
-	default:
-		return fs.ModeIrregular
-	}
 }
 
 func fileInfoFromFD(fd int, name string) (fs.FileInfo, error) {

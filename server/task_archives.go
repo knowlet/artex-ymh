@@ -189,7 +189,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
-	originalSize, compressedSize, checksum, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
+	originalSize, compressedSize, checksum, skips, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
 	if err != nil {
 		return err
 	}
@@ -213,10 +213,11 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		}()
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_database", 78)
-	// The walk rechecks skipped names after the last sibling is copied. Check
-	// them again here, before the archive row is committed, so a replacement
-	// made while the package was finished still rolls the workspace back.
-	if err := recheckArchiveSkipPaths(); err != nil {
+	// Persist the skipped names before the archive row is committed. A failed
+	// check returns here, so the workspace is restored and the row stays
+	// uncommitted. Startup recovery then also refuses to delete a stage whose
+	// journal was not verified.
+	if err := fileStage.sealSkips(skips); err != nil {
 		return err
 	}
 	if err := s.m.pg.CompleteTaskArchive(job.ID, snapshot, archivePath, checksum, originalSize, compressedSize); err != nil {

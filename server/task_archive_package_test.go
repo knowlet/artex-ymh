@@ -17,24 +17,25 @@ import (
 // writeTaskArchiveWithin fails the test if packaging is still running after
 // 5s. A FIFO swapped in for a listed file must not block the archive worker
 // until the package timeout.
-func writeTaskArchiveWithin(t *testing.T, archivePath, payload string, snapshot *pgdb.TaskArchiveSnapshot) (string, error) {
+func writeTaskArchiveWithin(t *testing.T, archivePath, payload string, snapshot *pgdb.TaskArchiveSnapshot) (string, *archiveSkipJournal, error) {
 	t.Helper()
 	type result struct {
 		checksum string
+		skips    *archiveSkipJournal
 		err      error
 	}
 	done := make(chan result, 1)
 	go func() {
-		_, _, checksum, err := writeTaskArchivePackage(archivePath, payload, snapshot)
-		done <- result{checksum, err}
+		_, _, checksum, skips, err := writeTaskArchivePackage(archivePath, payload, snapshot)
+		done <- result{checksum, skips, err}
 	}()
 	select {
 	case res := <-done:
-		return res.checksum, res.err
+		return res.checksum, res.skips, res.err
 	case <-time.After(5 * time.Second):
 		t.Fatal("archive still running after 5s")
 	}
-	return "", nil
+	return "", nil, nil
 }
 
 func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
@@ -84,15 +85,21 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 		FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: explorationID,
 		StreamedTables: map[string]string{"llm_records": pgdb.TaskArchiveLLMRecordsPath},
 	}
-	original, compressed, checksum, err := writeTaskArchivePackage(archivePath, stage.payload, snapshot)
+	original, compressed, checksum, skips, err := writeTaskArchivePackage(archivePath, stage.payload, snapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if original == 0 || compressed == 0 || checksum == "" {
 		t.Fatalf("invalid package metrics original=%d compressed=%d checksum=%q", original, compressed, checksum)
 	}
+	if err := stage.sealSkips(skips); err != nil {
+		t.Fatal(err)
+	}
 	if err := stage.commit(); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Lstat(stage.root); !os.IsNotExist(err) {
+		t.Fatalf("verified empty stage still present: %v", err)
 	}
 	extracted := filepath.Join(dataDir, "restore")
 	if err := extractTaskArchivePackage(archivePath, checksum, extracted); err != nil {
@@ -136,7 +143,7 @@ func TestTaskArchivePackageSkipsSymlink(t *testing.T) {
 
 	archivePath := filepath.Join(dataDir, "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
-	_, _, checksum, err := writeTaskArchivePackage(archivePath, payload, snapshot)
+	_, _, checksum, _, err := writeTaskArchivePackage(archivePath, payload, snapshot)
 	if err != nil {
 		t.Fatalf("archive should skip symlink, not fail: %v", err)
 	}
@@ -333,7 +340,7 @@ func TestTaskArchiveFailsWhenListedFileBecomesDirectory(t *testing.T) {
 	archivePath := taskArchivePath(dataDir, 1, taskID)
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: 7}
 	fdsBefore := openFDCount()
-	_, err = writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot)
+	_, _, err = writeTaskArchiveWithin(t, archivePath, stage.payload, snapshot)
 	if err != nil {
 		if rbErr := stage.rollback(); rbErr != nil {
 			t.Fatalf("archive: %v; rollback: %v", err, rbErr)
@@ -365,4 +372,85 @@ func openFDCount() int {
 		return -1
 	}
 	return len(entries)
+}
+
+type readyArchiveLookup struct{}
+
+func (readyArchiveLookup) GetTaskArchive(int64) (*pgdb.TaskArchive, error) {
+	return &pgdb.TaskArchive{State: pgdb.ArchiveReady}, nil
+}
+
+func TestRecoverTaskArchiveStageHonorsSkipJournal(t *testing.T) {
+	cases := []struct {
+		name  string
+		skips *archiveSkipJournal
+		keep  bool
+	}{
+		{name: "missing", keep: true},
+		{name: "unverified", skips: &archiveSkipJournal{Entries: []archiveSkipRecord{{Name: "a.fifo"}}}, keep: true},
+		{name: "verified-skipped", skips: &archiveSkipJournal{Verified: true, Entries: []archiveSkipRecord{{Name: "a.fifo", Kind: 1}}}, keep: true},
+		{name: "verified-empty", skips: &archiveSkipJournal{Verified: true}, keep: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "7")
+			kept := filepath.Join(root, "payload", "only-copy.txt")
+			if err := os.MkdirAll(filepath.Dir(kept), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(kept, []byte("only"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			journal := archiveStageJournal{ArchiveID: 7, TaskID: "42", Skips: tc.skips}
+			if err := writeArchiveJournal(filepath.Join(root, "journal.json"), journal); err != nil {
+				t.Fatal(err)
+			}
+			if err := recoverTaskArchiveStages(dataDir, readyArchiveLookup{}); err != nil {
+				t.Fatal(err)
+			}
+			_, err := os.Lstat(kept)
+			if tc.keep && err != nil {
+				t.Fatalf("stage file: %v", err)
+			}
+			if !tc.keep && !os.IsNotExist(err) {
+				t.Fatalf("verified empty stage file err=%v", err)
+			}
+		})
+	}
+
+	t.Run("corrupt journal", func(t *testing.T) {
+		dataDir := t.TempDir()
+		root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "8")
+		kept := filepath.Join(root, "payload", "only-copy.txt")
+		if err := os.MkdirAll(filepath.Dir(kept), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(kept, []byte("only"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "journal.json"), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveStages(dataDir, readyArchiveLookup{}); err == nil {
+			t.Fatal("corrupt journal was ignored")
+		}
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("corrupt journal stage was removed: %v", err)
+		}
+	})
+
+	t.Run("no journal", func(t *testing.T) {
+		dataDir := t.TempDir()
+		root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "9")
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveStages(dataDir, readyArchiveLookup{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(root); !os.IsNotExist(err) {
+			t.Fatalf("journal-less stage err=%v", err)
+		}
+	})
 }

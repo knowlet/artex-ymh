@@ -35,6 +35,11 @@ type archiveStageJournal struct {
 	ArchiveID int64             `json:"archive_id"`
 	TaskID    string            `json:"task_id"`
 	Moves     []archiveFileMove `json:"moves"`
+	// Skips is written before the archive row is committed. Nil means this
+	// stage never finished the skip check. Recovery must not delete that
+	// stage once the row is ready: an earlier process may have left it in
+	// place because a skipped name could not be shown to be unchanged.
+	Skips *archiveSkipJournal `json:"skips,omitempty"`
 }
 
 type archiveRestoreJournal struct {
@@ -182,7 +187,6 @@ func (s *taskArchiveFileStage) applyMoves() error {
 }
 
 func (s *taskArchiveFileStage) rollback() error {
-	resetArchiveSkipState()
 	if s == nil || s.done {
 		return nil
 	}
@@ -224,15 +228,47 @@ func (s *taskArchiveFileStage) commit() error {
 	if s == nil || s.done {
 		return nil
 	}
-	// RemoveAll deletes every name left out of the archive. A skipped FIFO can
-	// be replaced by a regular file after it was confirmed. Recheck before
-	// deleting, and leave the tree in place when a name changed.
-	if err := recheckArchiveSkipPaths(); err != nil {
-		return err
+	// A skipped name is not in the package. RemoveAll walks the live tree and
+	// deletes whatever is there now, including a replacement made after the
+	// last check. Only a verified journal with no skipped names is removed.
+	if !archiveSkipJournalAllowsDelete(s.journal.Skips) {
+		if s.journal.Skips == nil || !s.journal.Skips.Verified {
+			return errTaskArchiveSkipUnverified
+		}
+		s.done = true
+		log.Printf("[task-archive] 暂存目录保留未归档的特殊文件：%s", s.root)
+		return nil
 	}
-	resetArchiveSkipState()
 	s.done = true
 	return os.RemoveAll(s.root)
+}
+
+// sealSkips checks every skipped name against the parent directory recorded
+// for it, then writes that result into the stage journal. The caller does
+// this before the archive row is committed. A failed check is recorded as
+// not verified so a later startup does not remove the tree.
+func (s *taskArchiveFileStage) sealSkips(skips *archiveSkipJournal) error {
+	if s == nil {
+		return errors.New("nil task archive stage")
+	}
+	sealed := &archiveSkipJournal{}
+	if skips != nil {
+		sealed.Entries = append([]archiveSkipRecord(nil), skips.Entries...)
+	}
+	if err := verifyArchiveSkipJournal(s.payload, sealed); err != nil {
+		sealed.Verified = false
+		s.journal.Skips = sealed
+		_ = writeArchiveJournal(filepath.Join(s.root, "journal.json"), s.journal)
+		return err
+	}
+	sealed.Verified = true
+	s.journal.Skips = sealed
+	if err := writeArchiveJournal(filepath.Join(s.root, "journal.json"), s.journal); err != nil {
+		sealed.Verified = false
+		s.journal.Skips = sealed
+		return err
+	}
+	return nil
 }
 
 func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int64) (*taskArchiveRestoreFiles, error) {
@@ -394,7 +430,11 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 // recoverTaskArchiveStages resolves file renames left by an interrupted archive.
 // A committed cold task already has a verified package, so stale staging can be
 // discarded; otherwise files are moved back before the persistent job retries.
-func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
+type taskArchiveLookup interface {
+	GetTaskArchive(id int64) (*pgdb.TaskArchive, error)
+}
+
+func recoverTaskArchiveStages(dataDir string, pg taskArchiveLookup) error {
 	parent := filepath.Join(taskArchiveRoot(dataDir), ".staging")
 	entries, err := os.ReadDir(parent)
 	if os.IsNotExist(err) {
@@ -437,6 +477,14 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			continue
 		}
 		if archive != nil && archive.State == pgdb.ArchiveReady {
+			// A ready archive whose skip journal is missing, unverified, or
+			// lists a name is kept. The package does not contain that name,
+			// and deleting the stage is the only remaining copy's removal.
+			// A verified journal with no entries has nothing left out.
+			if !archiveSkipJournalAllowsDelete(journal.Skips) {
+				log.Printf("[task-archive] 启动恢复保留未验证或含未归档特殊文件的暂存目录：%s", root)
+				continue
+			}
 			if err := os.RemoveAll(root); err != nil {
 				errs = append(errs, err)
 			}
@@ -542,6 +590,7 @@ var (
 	errTaskArchiveReplacedByDirectory = errors.New("task archive entry was replaced by a directory")
 	errTaskArchiveTypeChanged         = errors.New("task archive entry type changed during walk")
 	errTaskArchiveReparsePoint        = errors.New("task archive reparse point")
+	errTaskArchiveSkipUnverified      = errors.New("task archive skipped name could not be verified")
 )
 
 func errTaskArchiveDirectory(path string) error {
@@ -581,18 +630,13 @@ func writeTaskArchiveHeader(w *tar.Writer, info fs.FileInfo, relative string) er
 	return w.WriteHeader(header)
 }
 
-func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
-	resetArchiveSkipState()
-	defer func() {
-		if err != nil {
-			resetArchiveSkipState()
-		}
-	}()
+func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, skips *archiveSkipJournal, err error) {
+	skips = &archiveSkipJournal{}
 	if snapshot == nil {
-		return 0, 0, "", errors.New("nil task archive snapshot")
+		return 0, 0, "", nil, errors.New("nil task archive snapshot")
 	}
 	if err = os.MkdirAll(filepath.Dir(path), archiveDirMode); err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	manifestFile, err := os.OpenFile(
 		filepath.Join(payloadDir, "manifest.json"),
@@ -600,7 +644,7 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		archiveFileMode,
 	)
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	encodeErr := json.NewEncoder(manifestFile).Encode(snapshot)
 	var syncErr error
@@ -608,13 +652,13 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		syncErr = manifestFile.Sync()
 	}
 	if err := errors.Join(encodeErr, syncErr, manifestFile.Close()); err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	temporary := path + ".partial"
 	_ = os.Remove(temporary)
 	file, err := os.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	committed := false
 	defer func() {
@@ -630,42 +674,42 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		zstd.WithEncoderCRC(true),
 	)
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	tarWriter := tar.NewWriter(encoder)
-	walkErr := archivePayloadFiles(tarWriter, payloadDir, &originalSize)
+	walkErr := archivePayloadFiles(tarWriter, payloadDir, &originalSize, skips)
 	if walkErr != nil {
 		_ = tarWriter.Close()
 		_ = encoder.Close()
-		return 0, 0, "", walkErr
+		return 0, 0, "", skips, walkErr
 	}
 	if err := tarWriter.Close(); err != nil {
 		_ = encoder.Close()
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	if err := encoder.Close(); err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	if err := file.Sync(); err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	if err := file.Close(); err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	stat, err := os.Stat(temporary)
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	compressedSize = stat.Size()
 	checksum = hex.EncodeToString(hasher.Sum(nil))
 	if err := os.Rename(temporary, path); err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	if err := os.Chmod(path, archiveFileMode); err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", skips, err
 	}
 	committed = true
-	return originalSize, compressedSize, checksum, nil
+	return originalSize, compressedSize, checksum, skips, nil
 }
 
 func extractTaskArchivePackage(path, expectedSHA, destination string) error {

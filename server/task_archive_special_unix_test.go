@@ -62,12 +62,21 @@ func archiveSpecialRoundTrip(t *testing.T, absent []string, plant func(t *testin
 	}
 	archivePath := taskArchivePath(dataDir, 1, taskID)
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: 7}
-	_, _, checksum, err := writeTaskArchivePackage(archivePath, stage.payload, snapshot)
+	_, _, checksum, skips, err := writeTaskArchivePackage(archivePath, stage.payload, snapshot)
 	if err != nil {
 		t.Fatalf("the task could not be archived: %v", err)
 	}
+	if err := stage.sealSkips(skips); err != nil {
+		t.Fatal(err)
+	}
+	if len(skips.Entries) == 0 {
+		t.Fatal("special file was not recorded")
+	}
 	if err := stage.commit(); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(stage.payload, "files", "tasks", taskID)); err != nil {
+		t.Fatalf("stage with a skipped name was removed: %v", err)
 	}
 	extracted := filepath.Join(dataDir, "restore")
 	if err := extractTaskArchivePackage(archivePath, checksum, extracted); err != nil {
@@ -133,7 +142,7 @@ func TestTaskArchiveSkipsFIFOSwappedAfterListing(t *testing.T) {
 
 	archivePath := filepath.Join(t.TempDir(), "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
-	checksum, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
+	checksum, _, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
 	if err != nil {
 		t.Fatalf("archive blocked or failed after a listed file became a FIFO: %v", err)
 	}
@@ -185,7 +194,7 @@ func TestTaskArchiveSkipsUnreadableFIFOSwappedAfterListing(t *testing.T) {
 
 	archivePath := filepath.Join(t.TempDir(), "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
-	checksum, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
+	checksum, _, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
 	if err != nil {
 		t.Fatalf("unreadable FIFO aborted the archive: %v", err)
 	}
@@ -236,7 +245,7 @@ func TestTaskArchiveSkipsSymlinkSwappedAfterListing(t *testing.T) {
 
 	archivePath := filepath.Join(root, "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
-	checksum, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
+	checksum, _, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
 	if err != nil {
 		t.Fatalf("symlink swapped in after listing failed the archive: %v", err)
 	}
@@ -293,7 +302,7 @@ func TestTaskArchiveDoesNotFollowParentReplacedBySymlink(t *testing.T) {
 
 	archivePath := filepath.Join(root, "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
-	checksum, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
+	checksum, _, err := writeTaskArchiveWithin(t, archivePath, payload, snapshot)
 	if err != nil {
 		t.Fatalf("archive: %v", err)
 	}
