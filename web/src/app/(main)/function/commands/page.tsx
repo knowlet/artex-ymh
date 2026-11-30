@@ -13,8 +13,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import type { CommandRecord, ToolStat } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { commandsPageReducer, initialCommandsPageState } from "./_state/commands-page.reducer";
 
 function fmtTime(ts: string) {
   return new Date(ts).toLocaleString("zh-CN", {
@@ -50,76 +51,56 @@ const PAGE_SIZES = [25, 50, 100];
 const CMD_MAX_LEN = 80;
 
 export default function CommandsPage() {
-  const [page, setPage] = React.useState(0);
-  const [size, setSize] = React.useState(50);
-  const [query, setQuery] = React.useState("");
-  const [queryQ, setQueryQ] = React.useState("");
-  const [taskFilter, setTaskFilter] = React.useState("");
-
-  const [commands, setCommands] = React.useState<CommandRecord[]>([]);
-  const [total, setTotal] = React.useState(0);
-  const [loading, setLoading] = React.useState(false);
-
-  // 各工具调用次数。弹窗打开时才拉取（多一次聚合查询，不必每次翻页都付）。
-  const [statsOpen, setStatsOpen] = React.useState(false);
-  const [stats, setStats] = React.useState<ToolStat[]>([]);
-  const [statsLoading, setStatsLoading] = React.useState(false);
-
-  // Selected execution is rendered in a right-side detail sheet.
-  const [selected, setSelected] = React.useState<CommandRecord | null>(null);
+  const [state, dispatch] = React.useReducer(commandsPageReducer, initialCommandsPageState);
+  const { filters, pagination, list, stats, selected } = state;
+  const { page, size } = pagination;
+  const { items: commands, total, loading } = list;
 
   // Debounce search input.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the reducer reads the latest query after each keystroke.
   React.useEffect(() => {
-    const t = setTimeout(() => setQueryQ(query.trim()), 300);
+    const t = setTimeout(() => dispatch({ type: "queryDebounced" }), 300);
     return () => clearTimeout(t);
-  }, [query]);
-
-  // Reset page on filter change.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: every filter change intentionally resets pagination.
-  React.useEffect(() => {
-    setPage(0);
-  }, [queryQ, taskFilter, size]);
+  }, [filters.query]);
 
   // Load data.
   React.useEffect(() => {
     let alive = true;
-    setLoading(true);
+    dispatch({ type: "list/loadStarted" });
     api
-      .commands({ task: taskFilter || undefined, q: queryQ || undefined, page, size })
+      .commands({ task: filters.task || undefined, q: filters.debouncedQuery || undefined, page, size })
       .then((r) => {
         if (!alive) return;
-        setCommands(r.commands ?? []);
-        setTotal(r.total ?? 0);
+        dispatch({ type: "list/loaded", items: r.commands ?? [], total: r.total ?? 0 });
       })
       .catch(() => {
         if (!alive) return;
-        setCommands([]);
-        setTotal(0);
+        dispatch({ type: "list/loaded", items: [], total: 0 });
       })
-      .finally(() => alive && setLoading(false));
+      .finally(() => alive && dispatch({ type: "list/loadFinished" }));
     return () => {
       alive = false;
     };
-  }, [page, size, queryQ, taskFilter]);
+  }, [page, size, filters.debouncedQuery, filters.task]);
 
   // 统计跟随筛选条件走，和表格描述的是同一批记录（但不分页）。
   React.useEffect(() => {
-    if (!statsOpen) return;
+    if (!stats.open) return;
     let alive = true;
-    setStatsLoading(true);
+    dispatch({ type: "statsLoadStarted" });
     api
-      .commandStats({ task: taskFilter || undefined, q: queryQ || undefined })
-      .then((r) => alive && setStats(r.stats ?? []))
-      .catch(() => alive && setStats([]))
-      .finally(() => alive && setStatsLoading(false));
+      .commandStats({ task: filters.task || undefined, q: filters.debouncedQuery || undefined })
+      .then((r) => alive && dispatch({ type: "statsLoaded", items: r.stats ?? [] }))
+      .catch(() => alive && dispatch({ type: "statsLoaded", items: [] }))
+      .finally(() => alive && dispatch({ type: "statsLoadFinished" }));
     return () => {
       alive = false;
     };
-  }, [statsOpen, queryQ, taskFilter]);
+  }, [stats.open, filters.debouncedQuery, filters.task]);
 
-  const statsTotal = stats.reduce((n, s) => n + s.total, 0);
-  const statsErrors = stats.reduce((n, s) => n + s.errors, 0);
-  const statsMax = stats.reduce((n, s) => Math.max(n, s.total), 0);
+  const statsTotal = stats.items.reduce((n, s) => n + s.total, 0);
+  const statsErrors = stats.items.reduce((n, s) => n + s.errors, 0);
+  const statsMax = stats.items.reduce((n, s) => Math.max(n, s.total), 0);
   const totalPages = Math.max(1, Math.ceil(total / size));
   const rangeStart = total === 0 ? 0 : page * size + 1;
   const rangeEnd = page * size + commands.length;
@@ -141,18 +122,21 @@ export default function CommandsPage() {
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             placeholder="搜索工具 / 参数..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            value={filters.query}
+            onChange={(e) => dispatch({ type: "queryChanged", query: e.target.value })}
             className="h-8 pl-8"
           />
         </div>
         <Input
           placeholder="任务 ID"
           className="h-8 w-28"
-          value={taskFilter}
-          onChange={(e) => setTaskFilter(e.target.value.replace(/\D/g, ""))}
+          value={filters.task}
+          onChange={(e) => dispatch({ type: "taskFilterChanged", task: e.target.value })}
         />
-        <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
+        <Select
+          value={String(size)}
+          onValueChange={(v) => dispatch({ type: "pagination/sizeChanged", size: Number(v) })}
+        >
           <SelectTrigger size="sm" className="w-28">
             <SelectValue />
           </SelectTrigger>
@@ -165,7 +149,12 @@ export default function CommandsPage() {
           </SelectContent>
         </Select>
 
-        <Button variant="outline" size="sm" className="h-8" onClick={() => setStatsOpen(true)}>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8"
+          onClick={() => dispatch({ type: "statsOpenChanged", open: true })}
+        >
           <BarChart3Icon className="size-4" />
           统计
         </Button>
@@ -179,7 +168,7 @@ export default function CommandsPage() {
             size="icon"
             className="size-8"
             disabled={page <= 0}
-            onClick={() => setPage((p) => Math.max(0, p - 1))}
+            onClick={() => dispatch({ type: "pagination/pageChanged", page: page - 1 })}
           >
             <ChevronLeftIcon />
           </Button>
@@ -191,7 +180,7 @@ export default function CommandsPage() {
             size="icon"
             className="size-8"
             disabled={page + 1 >= totalPages}
-            onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+            onClick={() => dispatch({ type: "pagination/pageChanged", page: Math.min(totalPages - 1, page + 1) })}
           >
             <ChevronRightIcon />
           </Button>
@@ -231,7 +220,7 @@ export default function CommandsPage() {
                     <TableRow
                       key={cmd.id}
                       className={cn("cursor-pointer", selected?.id === cmd.id && "bg-accent hover:bg-accent")}
-                      onClick={() => setSelected(cmd)}
+                      onClick={() => dispatch({ type: "selected", command: cmd })}
                     >
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
                         {fmtTime(cmd.created_at)}
@@ -273,16 +262,16 @@ export default function CommandsPage() {
       </div>
 
       {/* 工具调用统计：与表格同一批记录（同筛选、不分页） */}
-      <Dialog open={statsOpen} onOpenChange={setStatsOpen}>
+      <Dialog open={stats.open} onOpenChange={(open) => dispatch({ type: "statsOpenChanged", open })}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>工具调用统计</DialogTitle>
             <DialogDescription>
-              {taskFilter || queryQ ? "当前筛选条件下的全部记录" : "全部工具执行记录"}
-              {stats.length > 0 && (
+              {filters.task || filters.debouncedQuery ? "当前筛选条件下的全部记录" : "全部工具执行记录"}
+              {stats.items.length > 0 && (
                 <>
                   {" · "}
-                  <span className="tabular-nums">{stats.length}</span> 个工具 ·{" "}
+                  <span className="tabular-nums">{stats.items.length}</span> 个工具 ·{" "}
                   <span className="tabular-nums">{statsTotal}</span> 次调用
                   {statsErrors > 0 && (
                     <>
@@ -295,15 +284,15 @@ export default function CommandsPage() {
             </DialogDescription>
           </DialogHeader>
 
-          {statsLoading && stats.length === 0 ? (
+          {stats.loading && stats.items.length === 0 ? (
             <div className="py-10 text-center">
               <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
             </div>
-          ) : stats.length === 0 ? (
+          ) : stats.items.length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">暂无统计数据</div>
           ) : (
             <div className="-mr-2 max-h-[55vh] space-y-1 overflow-auto pr-2">
-              {stats.map((s) => (
+              {stats.items.map((s) => (
                 <div key={s.tool} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-md p-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
@@ -332,7 +321,7 @@ export default function CommandsPage() {
         </DialogContent>
       </Dialog>
 
-      <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
+      <Sheet open={selected !== null} onOpenChange={(open) => !open && dispatch({ type: "selected", command: null })}>
         <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[46rem]! sm:max-w-[46rem]!">
           {selected && (
             <>

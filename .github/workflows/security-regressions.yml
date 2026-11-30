@@ -214,6 +214,9 @@ jobs:
         run: node --test web/src/lib/auth-refresh.test.mjs web/src/lib/safe-href.test.mjs
       - run: npm ci
         working-directory: web
+      - name: Commands reducer state regressions
+        run: npm run test:reducers
+        working-directory: web
       - name: Type check notification security options
         run: npx tsc --noEmit
         working-directory: web
