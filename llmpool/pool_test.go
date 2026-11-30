@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -283,6 +284,48 @@ func TestSkipsMembersTooSmallForRequest(t *testing.T) {
 	}
 	if small.calls != 0 {
 		t.Fatalf("sent a request to a member that can't hold it (calls=%d)", small.calls)
+	}
+}
+
+func TestWindowFilterReservesOutputTokens(t *testing.T) {
+	// 350 prompt characters estimate to 100 tokens. At the exact boundary,
+	// the preferred profile fits; one more output token must select the backup.
+	for _, tc := range []struct {
+		name      string
+		maxTokens int
+		want      string
+	}{
+		{"unspecified output budget", 0, "small"},
+		{"exact fit", 50, "small"},
+		{"one token over", 51, "big"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			small, big := okProv("small", "small"), okProv("big", "big")
+			ms, mb := member(1, "small", 10, small), member(2, "big", 5, big)
+			ms.WindowTokens, mb.WindowTokens = 150, 1_000
+			p := New([]*Member{ms, mb}, NewRegistry(nil, nil))
+			req := llm.CompletionRequest{
+				Messages:  []llm.Message{llm.UserText(strings.Repeat("x", 350))},
+				MaxTokens: tc.maxTokens,
+			}
+			got, err := drain(p.Stream(t.Context(), req))
+			if err != nil || got != tc.want {
+				t.Fatalf("Stream = %q, %v; want %q, nil", got, err, tc.want)
+			}
+			if tc.want == "big" && small.calls != 0 {
+				t.Fatalf("small profile was called %d times despite insufficient window", small.calls)
+			}
+		})
+	}
+}
+
+func TestEstimateTokensSaturatesOutputBudget(t *testing.T) {
+	req := llm.CompletionRequest{
+		Messages:  []llm.Message{llm.UserText("1234567")},
+		MaxTokens: math.MaxInt,
+	}
+	if got := estimateTokens(req); got != math.MaxInt {
+		t.Fatalf("estimateTokens = %d, want saturated %d", got, math.MaxInt)
 	}
 }
 

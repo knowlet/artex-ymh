@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -281,6 +282,7 @@ func trimErr(err error) string {
 // estimateTokens roughly sizes a request so members whose context window clearly
 // can't hold it are skipped. Deliberately crude (~3.5 chars/token) and biased to
 // over-estimate slightly; it only needs to tell "fits" from "nowhere near".
+// A positive MaxTokens reserves response space in the same context window.
 func estimateTokens(req llm.CompletionRequest) int {
 	n := 0
 	for _, s := range req.System {
@@ -294,7 +296,15 @@ func estimateTokens(req llm.CompletionRequest) int {
 		// cheaply — charge a flat ~120 chars per top-level property instead.
 		n += len(t.Name) + len(t.Description) + len(t.InputSchema)*120
 	}
-	return n * 2 / 7 // ≈ len/3.5
+	// Divide before multiplying so a large prompt does not overflow here.
+	est := n/7*2 + n%7*2/7 // ≈ len/3.5
+	if req.MaxTokens > 0 {
+		if req.MaxTokens > math.MaxInt-est {
+			return math.MaxInt
+		}
+		est += req.MaxTokens
+	}
+	return est
 }
 
 func blocksLen(bs []llm.ContentBlock) int {
