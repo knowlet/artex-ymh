@@ -11,16 +11,16 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// errTaskArchiveReparsePoint is returned for a reparse point that is neither a
-// symlink nor a junction. The handle was opened with FILE_FLAG_OPEN_REPARSE_POINT,
-// so reading it would store the reparse data rather than the file bytes.
-var errTaskArchiveReparsePoint = errors.New("task archive reparse point")
-
 // openTaskArchiveRegular opens path without following a symlink or junction,
 // and returns that handle only when it is a regular file. A directory fails
-// the archive. The caller copies this handle.
+// the archive. The caller copies this handle. path is converted to an
+// extended-length path first so a file WalkDir listed past MAX_PATH still opens.
 func openTaskArchiveRegular(path string) (*os.File, fs.FileInfo, error) {
-	pathp, err := windows.UTF16PtrFromString(path)
+	opened, err := archiveWindowsPath(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	pathp, err := windows.UTF16PtrFromString(opened)
 	if err != nil {
 		return nil, nil, err
 	}

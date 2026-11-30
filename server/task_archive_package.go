@@ -520,14 +520,18 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 }
 
 // errTaskArchiveSkipSymlink and errTaskArchiveSkipSpecial mean the entry is
-// left out of the archive. errTaskArchiveReplacedByDirectory is not a skip: a
-// path listed as a regular file that is a directory when opened must fail the
-// archive. The walk will not visit that directory's children, so skipping it
-// would let stage.commit delete them.
+// left out of the archive. The other sentinels are not skips: the walk did
+// not store the entry, so a successful archive would let stage.commit delete
+// it. errTaskArchiveReplacedByDirectory is a listed file that opened as a
+// directory. errTaskArchiveTypeChanged is a listed special file or symlink
+// whose type is no longer that special file or symlink. errTaskArchiveReparsePoint
+// is a Windows reparse tag the archive cannot store.
 var (
 	errTaskArchiveSkipSymlink         = errors.New("task archive symlink")
 	errTaskArchiveSkipSpecial         = errors.New("task archive non-regular file")
 	errTaskArchiveReplacedByDirectory = errors.New("task archive entry was replaced by a directory")
+	errTaskArchiveTypeChanged         = errors.New("task archive entry type changed during walk")
+	errTaskArchiveReparsePoint        = errors.New("task archive reparse point")
 )
 
 func errTaskArchiveDirectory(path string) error {
@@ -697,26 +701,8 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 		if relative, err := filepath.Rel(destination, target); err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("unsafe task archive target %q", header.Name)
 		}
-		switch header.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(target, archiveDirMode); err != nil {
-				return err
-			}
-		case tar.TypeReg, tar.TypeRegA:
-			if err := os.MkdirAll(filepath.Dir(target), archiveDirMode); err != nil {
-				return err
-			}
-			output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(header.Mode)&0o777)
-			if err != nil {
-				return err
-			}
-			_, copyErr := io.CopyN(output, tarReader, header.Size)
-			closeErr := output.Close()
-			if err := errors.Join(copyErr, closeErr); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("unsupported task archive entry type %d", header.Typeflag)
+		if err := extractArchiveEntry(destination, clean, header, tarReader); err != nil {
+			return err
 		}
 	}
 	return nil
