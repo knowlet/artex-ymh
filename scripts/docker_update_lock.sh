@@ -18,6 +18,10 @@ release_update_lock(){
     docker rm -f "$UPDATE_LOCK_ID" >/dev/null 2>&1 || true
     UPDATE_LOCK_ID=
   fi
+  if [ -n "${COMPOSE_PIN_DIR:-}" ]; then
+    rm -rf "$COMPOSE_PIN_DIR"
+    COMPOSE_PIN_DIR=
+  fi
 }
 
 lock_host(){
@@ -343,46 +347,176 @@ reap_stale_update_lock(){
 # daemon that receives the API call, including daemons whose ID contains
 # colons. Encoding the ID into the name rejects those daemons.
 UPDATE_LOCK_NAME=artex-ymh-update-lock
+COMPOSE_PIN_DIR=
+
+# Read one assignment from the project .env without shell expansion.
+# Compose itself loads COMPOSE_FILE from that file when the shell has not
+# exported it.
+dotenv_value(){
+  local key=$1
+  [ -f .env ] || return 0
+  python3 - "$key" .env <<'PY'
+import sys
+key, path = sys.argv[1], sys.argv[2]
+for raw in open(path):
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    if line.startswith("export "):
+        line = line[len("export "):].lstrip()
+    if "=" not in line:
+        continue
+    name, value = line.split("=", 1)
+    if name.strip() != key:
+        continue
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    sys.stdout.write(value)
+    break
+PY
+}
+
+# The file list Compose would use before any temporary image override.
+# An exported COMPOSE_FILE wins. Otherwise the value in .env wins.
+# Otherwise the default file plus an automatically discovered override.
+effective_compose_files(){
+  local sep main override candidate listed
+  if [ -n "${COMPOSE_FILE:-}" ]; then
+    printf '%s\n' "$COMPOSE_FILE"
+    return 0
+  fi
+  listed=$(dotenv_value COMPOSE_FILE || true)
+  if [ -n "$listed" ]; then
+    printf '%s\n' "$listed"
+    return 0
+  fi
+  sep=${COMPOSE_PATH_SEPARATOR:-}
+  if [ -z "$sep" ]; then
+    sep=$(dotenv_value COMPOSE_PATH_SEPARATOR || true)
+  fi
+  [ -n "$sep" ] || sep=:
+  main=
+  for candidate in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+    if [ -f "$candidate" ]; then
+      main=$PWD/$candidate
+      break
+    fi
+  done
+  if [ -z "$main" ]; then
+    main=$PWD/docker-compose.yml
+  fi
+  override=
+  for candidate in compose.override.yaml compose.override.yml docker-compose.override.yaml docker-compose.override.yml; do
+    if [ -f "$candidate" ]; then
+      override=$PWD/$candidate
+      break
+    fi
+  done
+  if [ -n "$override" ]; then
+    printf '%s%s%s\n' "$main" "$sep" "$override"
+  else
+    printf '%s\n' "$main"
+  fi
+}
+
+ensure_pin_dir(){
+  if [ -n "${COMPOSE_PIN_DIR:-}" ] && [ -d "$COMPOSE_PIN_DIR" ]; then
+    return 0
+  fi
+  COMPOSE_PIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/artex-compose.XXXXXX") || die "无法创建 Compose 覆盖目录，已停止"
+}
+
+append_compose_override(){
+  local pin=$1 sep base
+  if [ -z "${COMPOSE_PATH_SEPARATOR:-}" ]; then
+    sep=$(dotenv_value COMPOSE_PATH_SEPARATOR || true)
+    if [ -n "$sep" ]; then
+      COMPOSE_PATH_SEPARATOR=$sep
+      export COMPOSE_PATH_SEPARATOR
+    fi
+  fi
+  sep=${COMPOSE_PATH_SEPARATOR:-:}
+  base=$(effective_compose_files) || die "无法确定 Compose 文件清单，已停止"
+  COMPOSE_FILE="${base}${sep}${pin}"
+  export COMPOSE_FILE
+}
 
 # Build and deploy artex under a tag that belongs to this invocation.
 # A shell killed with SIGKILL does not run the lock trap, and its compose
 # build can still finish. That build must not retag the image this
-# invocation is about to start.
+# invocation is about to start. After a successful start, publish the
+# same image as artex-ymh:local so later recovery commands select it.
 pin_artex_image(){
-  local nonce tag pin sep base
+  local nonce tag pin
   nonce=$(date +%s)-$$
   tag=artex-ymh:build-$nonce
-  pin=$(mktemp "${TMPDIR:-/tmp}/artex-image.XXXXXX.yml") || die "无法创建镜像覆盖文件，已停止"
+  ensure_pin_dir
+  pin=$COMPOSE_PIN_DIR/artex.yml
   cat > "$pin" <<EOF
 services:
   artex:
     image: $tag
     pull_policy: never
 EOF
-  sep=${COMPOSE_PATH_SEPARATOR:-:}
-  base=${COMPOSE_FILE:-$PWD/docker-compose.yml}
-  export COMPOSE_FILE="${base}${sep}${pin}"
+  append_compose_override "$pin"
   export ARTEX_BUILD_IMAGE=$tag
 }
 
-# After compose build, pin postgres to the image ID just produced so a
-# later retag of the same name cannot start a different build.
+# Pin postgres to the image ID currently selected, before preflight and
+# before startup, so a retag of that name cannot change the database.
 pin_built_postgres_image(){
-  local name id pin sep base
+  local name id pin
   name=$(configured_postgres_image) || die "无法读取 Compose 里的 PostgreSQL 镜像，已停止"
-  id=$(docker image inspect "$name" --format '{{.Id}}') || die "无法读取已构建的 PostgreSQL 镜像 ID，已停止：$name"
+  id=$(docker image inspect "$name" --format '{{.Id}}') || die "无法读取 PostgreSQL 镜像 ID，已停止：$name"
   id=$(printf '%s' "$id" | tr -d '[:space:]')
-  [ -n "$id" ] || die "无法读取已构建的 PostgreSQL 镜像 ID，已停止：$name"
-  pin=$(mktemp "${TMPDIR:-/tmp}/artex-pg.XXXXXX.yml") || die "无法创建镜像覆盖文件，已停止"
+  [ -n "$id" ] || die "无法读取 PostgreSQL 镜像 ID，已停止：$name"
+  ensure_pin_dir
+  pin=$COMPOSE_PIN_DIR/postgres.yml
   cat > "$pin" <<EOF
 services:
   postgres:
     image: $id
     pull_policy: never
 EOF
-  sep=${COMPOSE_PATH_SEPARATOR:-:}
-  base=${COMPOSE_FILE:-$PWD/docker-compose.yml}
-  export COMPOSE_FILE="${base}${sep}${pin}"
+  append_compose_override "$pin"
+}
+
+# Image-only services (Traefik and similar) are not built and are not the
+# pinned PostgreSQL or ARTEX images. Fetch them before PostgreSQL starts.
+pull_unbuilt_images(){
+  local names
+  names=$(docker compose config --format json | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+for name, svc in (doc.get("services") or {}).items():
+    if not isinstance(svc, dict):
+        continue
+    if name in ("postgres", "artex"):
+        continue
+    if svc.get("build"):
+        continue
+    image = svc.get("image") or ""
+    if not isinstance(image, str) or not image or image.startswith("artex-ymh:"):
+        continue
+    print(name)
+') || die "无法读取 Compose 服务清单，已停止"
+  if [ -z "$names" ]; then
+    return 0
+  fi
+  set --
+  while IFS= read -r svc; do
+    [ -n "$svc" ] || continue
+    set -- "$@" "$svc"
+  done <<EOF
+$names
+EOF
+  docker compose pull "$@"
+}
+
+publish_deployed_artex(){
+  [ -n "${ARTEX_BUILD_IMAGE:-}" ] || die "没有本次构建的 ARTEX 镜像，已停止"
+  docker tag "$ARTEX_BUILD_IMAGE" artex-ymh:local
 }
 
 acquire_update_lock(){

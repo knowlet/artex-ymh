@@ -162,17 +162,39 @@ class DockerUpdateTests(unittest.TestCase):
             "                break\n"
             "    if not image:\n"
             "        image = 'postgres:16-alpine'\n"
-            "    sys.stdout.write(json.dumps({'services': {'postgres': {'image': image}}}))\n"
+            "    services = {'postgres': {'image': image}}\n"
+            "    for candidate in ('docker-compose.yml', 'compose.yml'):\n"
+            "        path = Path(candidate)\n"
+            "        if path.is_file() and 'image: traefik' in path.read_text():\n"
+            "            services['traefik'] = {'image': 'traefik:v3.7'}\n"
+            "    sys.stdout.write(json.dumps({'services': services}))\n"
             "    sys.exit(0)\n"
             "if args[:2] == ['image', 'inspect']:\n"
-            "    image = args[-1]\n"
+            "    image = ''\n"
+            "    fmt = ''\n"
+            "    skip_next = False\n"
+            "    for arg in args[2:]:\n"
+            "        if skip_next:\n"
+            "            fmt = arg\n"
+            "            skip_next = False\n"
+            "            continue\n"
+            "        if arg == '--format':\n"
+            "            skip_next = True\n"
+            "            continue\n"
+            "        if arg.startswith('-'):\n"
+            "            continue\n"
+            "        image = arg\n"
             "    with open(os.environ['TEST_IMAGE_LOG'], 'a') as log:\n"
             "        log.write('inspect ' + image + '\\n')\n"
             "    cached = os.environ.get('TEST_CACHED_IMAGES', '')\n"
             "    if cached and image not in cached.split(','):\n"
             "        sys.exit(1)\n"
-            "    if '--format' in args and '.Id' in args[args.index('--format') + 1]:\n"
+            "    if '.Id' in fmt:\n"
             "        sys.stdout.write('sha256:testedpostgres\\n')\n"
+            "    sys.exit(0)\n"
+            "if args[:1] == ['tag']:\n"
+            "    with open(os.environ['TEST_TAG_LOG'], 'a') as log:\n"
+            "        log.write(' '.join(args) + '\\n')\n"
             "    sys.exit(0)\n"
             "if args[:1] == ['pull']:\n"
             "    image = args[-1]\n"
@@ -306,6 +328,7 @@ class DockerUpdateTests(unittest.TestCase):
             TEST_DOCKER_ID=self.root.name,
             TEST_NET_LOCKS=str(self.net_locks),
             TEST_IMAGE_LOG=str(self.root / "images.log"),
+            TEST_TAG_LOG=str(self.root / "tags-published.log"),
         )
         (self.root / "tmp").mkdir()
 
@@ -341,7 +364,7 @@ class DockerUpdateTests(unittest.TestCase):
                 ["compose", "version"],
                 ["preflight"],
                 ["compose", "build", "artex"],
-                ["compose", "up", "-d", "--no-deps", "--wait", "--wait-timeout", "120", "postgres"],
+                ["compose", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "120", "postgres"],
                 ["compose", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "artex"],
             ],
         )
@@ -368,7 +391,7 @@ class DockerUpdateTests(unittest.TestCase):
 
     def test_unhealthy_postgres_does_not_start_artex(self):
         self.env["TEST_DOCKER_FAIL"] = json.dumps(
-            ["compose", "up", "-d", "--no-deps", "--wait", "--wait-timeout", "120", "postgres"]
+            ["compose", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "120", "postgres"]
         )
         result, calls = self.run_script()
         self.assertNotEqual(result.returncode, 0)
@@ -405,6 +428,7 @@ class DockerUpdateTests(unittest.TestCase):
                 ["info", "--format", "{{.ID}}"],
                 ["compose", "build"],
                 ["preflight"],
+                ["compose", "pull", "traefik"],
                 ["compose", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "120", "postgres"],
                 ["compose", "up", "-d", "--no-build", "--pull", "never"],
             ],
@@ -444,7 +468,7 @@ class DockerUpdateTests(unittest.TestCase):
             ["compose", "version"],
             ["preflight"],
             ["compose", "build", "artex"],
-            ["compose", "up", "-d", "--no-deps", "--wait", "--wait-timeout", "120", "postgres"],
+            ["compose", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "120", "postgres"],
             ["compose", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "artex"],
         ]
         self.assertEqual([call for call in calls if call == info], [info, info])
@@ -531,7 +555,7 @@ class DockerUpdateTests(unittest.TestCase):
             ["compose", "version"],
             ["preflight"],
             ["compose", "build", "artex"],
-            ["compose", "up", "-d", "--no-deps", "--wait", "--wait-timeout", "120", "postgres"],
+            ["compose", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "120", "postgres"],
             ["compose", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "artex"],
         ]
         self.assertEqual([call for call in calls if call == info], [info, info])
@@ -1114,6 +1138,83 @@ class DockerUpdateTests(unittest.TestCase):
         self.assertIn("更新锁没有进程号", result.stderr)
         self.assertTrue(net.is_dir())
         self.assertFalse(any(call[:2] == ["compose", "build"] for call in calls))
+
+    def test_update_keeps_the_documented_pg17_override(self):
+        env = self.env.copy()
+        env.pop("COMPOSE_FILE", None)
+        env["TEST_COMPOSE_LOG"] = str(self.root / "compose.log")
+        (self.root / "docker-compose.override.yml").write_text(
+            "volumes:\n  pgdata:\n    name: artex-ymh_pgdata17\n"
+        )
+        result, calls = self.run_script(env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["preflight"], calls)
+        self.assertIn("artex-ymh_pgdata17", (self.root / "compose.log").read_text())
+
+    def test_update_keeps_compose_file_set_only_in_dotenv(self):
+        env = self.env.copy()
+        env.pop("COMPOSE_FILE", None)
+        env["TEST_COMPOSE_LOG"] = str(self.root / "compose.log")
+        (self.root / "pg17.yml").write_text(
+            "volumes:\n  pgdata:\n    name: artex-ymh_pgdata17\n"
+        )
+        (self.root / ".env").write_text(
+            self.original_env + "COMPOSE_FILE=docker-compose.yml:pg17.yml\n"
+        )
+        result, calls = self.run_script(env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["preflight"], calls)
+        self.assertIn("artex-ymh_pgdata17", (self.root / "compose.log").read_text())
+        self.assertIn("COMPOSE_FILE=docker-compose.yml:pg17.yml\n", (self.root / ".env").read_text())
+
+    def test_successful_update_publishes_artex_local(self):
+        result, _ = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        published = (self.root / "tags-published.log").read_text().splitlines()
+        self.assertEqual(len(published), 1)
+        _tag, source, dest = published[0].split(" ", 2)
+        self.assertTrue(source.startswith("artex-ymh:build-"))
+        self.assertEqual(dest, "artex-ymh:local")
+
+    def test_apple_mktemp_can_run_twice(self):
+        (self.root / "bin" / "mktemp").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys, tempfile\n"
+            "args = sys.argv[1:]\n"
+            "make_dir = False\n"
+            "if args and args[0] == '-d':\n"
+            "    make_dir = True\n"
+            "    args = args[1:]\n"
+            "if len(args) != 1:\n"
+            "    sys.stderr.write('mktemp: bad args\\n')\n"
+            "    sys.exit(1)\n"
+            "template = args[0]\n"
+            "if not template.endswith('XXXXXX'):\n"
+            "    if os.path.exists(template):\n"
+            "        sys.stderr.write('mktemp: mkstemp failed: File exists\\n')\n"
+            "        sys.exit(1)\n"
+            "    if make_dir:\n"
+            "        os.mkdir(template, 0o700)\n"
+            "    else:\n"
+            "        open(template, 'x').close()\n"
+            "    print(template)\n"
+            "    sys.exit(0)\n"
+            "prefix = template[:-6]\n"
+            "parent = os.path.dirname(prefix) or '.'\n"
+            "base = os.path.basename(prefix)\n"
+            "os.makedirs(parent, exist_ok=True)\n"
+            "if make_dir:\n"
+            "    print(tempfile.mkdtemp(prefix=base, dir=parent))\n"
+            "else:\n"
+            "    fd, path = tempfile.mkstemp(prefix=base, dir=parent)\n"
+            "    os.close(fd)\n"
+            "    print(path)\n"
+        )
+        (self.root / "bin" / "mktemp").chmod(0o755)
+        first, _ = self.run_script()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second, _ = self.run_script()
+        self.assertEqual(second.returncode, 0, second.stderr)
 
     def test_lock_diagnostics_stay_inside_a_private_directory(self):
         env = self.env.copy()

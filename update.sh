@@ -39,6 +39,10 @@ update_docker(){
     || die "未检测到 docker / docker compose，请先用 ./install.sh 安装部署"
   [ -f .env ] || die "未找到 .env，请先运行 ./install.sh 完成首次部署"
 
+  # Freeze PostgreSQL at its current image ID before the ARTEX build.
+  # A retag of the mutable name during that build must not replace the
+  # database that preflight accepted.
+  pin_built_postgres_image
   info "检查 PostgreSQL 数据目录与目标镜像的大版本…"
   bash scripts/check_postgres_version.sh
 
@@ -47,10 +51,11 @@ update_docker(){
   info "从当前源码重建 ARTEX 镜像…"
   docker compose build artex
   info "启动 PostgreSQL 并等待健康检查…"
-  docker compose up -d --no-deps --wait --wait-timeout 120 postgres
+  docker compose up -d --no-deps --no-build --pull never --wait --wait-timeout 120 postgres
   info "重建 ARTEX（启动时应用 schema 变更）…"
   # 防止 up artex 经 depends_on 再次重建 postgres 或其他本地定制服务。
   docker compose up -d --no-deps --no-build --pull never artex
+  publish_deployed_artex
   ok "更新完成 → http://localhost:8787"
   info "查看日志：docker compose logs -f artex"
   info "清理旧镜像（可选）：docker image prune -f"
