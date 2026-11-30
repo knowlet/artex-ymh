@@ -65,9 +65,9 @@ install_docker(){
   info "拉取未构建的镜像…"
   pull_unbuilt_images
   info "启动 PostgreSQL 并等待健康检查…"
-  docker compose up -d --no-deps --no-build --pull never --wait --wait-timeout 120 postgres
+  run_locked docker compose up -d --no-deps --no-build --pull never --wait --wait-timeout 120 postgres
   info "启动服务…"
-  docker compose up -d --no-build --pull never
+  run_locked docker compose up -d --no-build --pull never
   publish_deployed_artex
   ok "启动完成 → http://localhost:8787"
   info "查看日志：docker compose logs -f artex"

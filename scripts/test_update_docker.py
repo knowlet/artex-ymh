@@ -84,7 +84,7 @@ class DockerUpdateTests(unittest.TestCase):
             "    (path / 'labels').write_text(json.dumps(labels))\n"
             "\n"
             "def record(labels):\n"
-            "    keys = ['id', 'artex.lock/pid', 'artex.lock/start', 'artex.lock/wall', 'artex.lock/host', 'artex.lock/pidns', 'artex.lock/uid']\n"
+            "    keys = ['id', 'artex.lock/pid', 'artex.lock/start', 'artex.lock/wall', 'artex.lock/host', 'artex.lock/pidns', 'artex.lock/uid', 'artex.lock/piddir']\n"
             "    return '|'.join(str(labels.get(key, '')) for key in keys)\n"
             "\n"
             "def create_lock(name, labels, kind, running=None):\n"
@@ -147,9 +147,59 @@ class DockerUpdateTests(unittest.TestCase):
             "        shutil.rmtree(net_root() / target)\n"
             "    sys.exit(0)\n"
             "\n"
-            "if args[:3] == ['compose', 'config', '--format']:\n"
-            "    # Compose: a shell variable wins, otherwise .env, otherwise the\n"
-            "    # file default used by this repository.\n"
+            "def compose_inputs():\n"
+            "    sep = os.environ.get('COMPOSE_PATH_SEPARATOR') or ':'\n"
+            "    def assignment(path, key):\n"
+            "        if not path or not os.path.isfile(path):\n"
+            "            return ''\n"
+            "        for line in open(path):\n"
+            "            text = line.strip()\n"
+            "            if text.startswith('export '):\n"
+            "                text = text[len('export '):].strip()\n"
+            "            if text.startswith(key + '='):\n"
+            "                return text.split('=', 1)[1].strip().strip('\"').strip(\"'\")\n"
+            "        return ''\n"
+            "    listed = os.environ.get('COMPOSE_FILE', '')\n"
+            "    if not listed:\n"
+            "        raw = os.environ.get('COMPOSE_ENV_FILES', '')\n"
+            "        for env_file in [part for part in raw.replace(';', sep).split(sep) if part]:\n"
+            "            listed = assignment(env_file, 'COMPOSE_FILE')\n"
+            "            if listed:\n"
+            "                break\n"
+            "    if not listed:\n"
+            "        listed = assignment('.env', 'COMPOSE_FILE')\n"
+            "    paths = []\n"
+            "    if listed:\n"
+            "        for path in listed.split(sep):\n"
+            "            if path and os.path.isfile(path):\n"
+            "                paths.append(path)\n"
+            "        return paths\n"
+            "    for candidate in ('compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'):\n"
+            "        if os.path.isfile(candidate):\n"
+            "            paths.append(os.path.abspath(candidate))\n"
+            "            break\n"
+            "    for candidate in ('compose.override.yaml', 'compose.override.yml', 'docker-compose.override.yaml', 'docker-compose.override.yml'):\n"
+            "        if os.path.isfile(candidate):\n"
+            "            paths.append(os.path.abspath(candidate))\n"
+            "            break\n"
+            "    return paths\n"
+            "def resolved_volume_name():\n"
+            "    name = ''\n"
+            "    for path in compose_inputs():\n"
+            "        for line in open(path):\n"
+            "            text = line.strip()\n"
+            "            if text.startswith('name:'):\n"
+            "                name = text.split(':', 1)[1].strip()\n"
+            "    return name or 'reviewproject_pgdata'\n"
+            "def note_volume(phase):\n"
+            "    path = os.environ.get('TEST_VOLUME_LOG', '')\n"
+            "    if not path:\n"
+            "        return\n"
+            "    with open(path, 'a') as log:\n"
+            "        log.write(phase + ' ' + resolved_volume_name() + '\\n')\n"
+            "def postgres_image():\n"
+            "    if os.environ.get('TEST_POSTGRES_LOCAL_BUILD') == '1':\n"
+            "        return 'postgres:local-only'\n"
             "    image = os.environ.get('POSTGRES_IMAGE', '')\n"
             "    if not image and Path('.env').is_file():\n"
             "        for line in Path('.env').read_text().splitlines():\n"
@@ -160,13 +210,46 @@ class DockerUpdateTests(unittest.TestCase):
             "            if key.strip() == 'POSTGRES_IMAGE':\n"
             "                image = value.strip().strip('\"').strip(\"'\")\n"
             "                break\n"
+            "    return image or 'postgres:16-alpine'\n"
+            "def image_present(image):\n"
+            "    built = os.environ.get('TEST_IMAGE_LOG', '') + '.built'\n"
+            "    if built and os.path.isfile(built) and image in open(built).read().split():\n"
+            "        return True\n"
+            "    cached = os.environ.get('TEST_CACHED_IMAGES', '')\n"
+            "    if cached and image not in cached.split(','):\n"
+            "        return False\n"
+            "    return True\n"
+            "def remember_image(image):\n"
             "    if not image:\n"
-            "        image = 'postgres:16-alpine'\n"
-            "    services = {'postgres': {'image': image}}\n"
+            "        return\n"
+            "    with open(os.environ['TEST_IMAGE_LOG'] + '.built', 'a') as built:\n"
+            "        built.write(image + '\\n')\n"
+            "if args[:2] == ['compose', 'config'] and '-o' in args:\n"
+            "    dest = args[args.index('-o') + 1]\n"
+            "    chunks = []\n"
+            "    for path in compose_inputs():\n"
+            "        chunks.append(open(path).read())\n"
+            "    text = '\\n'.join(chunks)\n"
+            "    if not text.strip():\n"
+            "        text = 'services: {}\\n'\n"
+            "    Path(dest).write_text(text)\n"
+            "    note_volume('snapshot')\n"
+            "    sys.exit(0)\n"
+            "if args[:3] == ['compose', 'config', '--format']:\n"
+            "    # Compose: a shell variable wins, otherwise .env, otherwise the\n"
+            "    # file default used by this repository. COMPOSE_ENV_FILES can\n"
+            "    # select the project files before any image pin is appended.\n"
+            "    image = postgres_image()\n"
+            "    postgres = {'image': image}\n"
+            "    if os.environ.get('TEST_POSTGRES_LOCAL_BUILD') == '1':\n"
+            "        postgres['build'] = '.'\n"
+            "        postgres['pull_policy'] = 'never'\n"
+            "    services = {'postgres': postgres}\n"
             "    for candidate in ('docker-compose.yml', 'compose.yml'):\n"
             "        path = Path(candidate)\n"
             "        if path.is_file() and 'image: traefik' in path.read_text():\n"
             "            services['traefik'] = {'image': 'traefik:v3.7'}\n"
+            "    note_volume('config')\n"
             "    sys.stdout.write(json.dumps({'services': services}))\n"
             "    sys.exit(0)\n"
             "if args[:2] == ['image', 'inspect']:\n"
@@ -186,8 +269,7 @@ class DockerUpdateTests(unittest.TestCase):
             "        image = arg\n"
             "    with open(os.environ['TEST_IMAGE_LOG'], 'a') as log:\n"
             "        log.write('inspect ' + image + '\\n')\n"
-            "    cached = os.environ.get('TEST_CACHED_IMAGES', '')\n"
-            "    if cached and image not in cached.split(','):\n"
+            "    if not image_present(image):\n"
             "        sys.exit(1)\n"
             "    if '.Id' in fmt:\n"
             "        sys.stdout.write('sha256:testedpostgres\\n')\n"
@@ -303,6 +385,13 @@ class DockerUpdateTests(unittest.TestCase):
             "    adjust(1)\n"
             "    time.sleep(float(hold))\n"
             "    adjust(-1)\n"
+            "hold_up = os.environ.get('TEST_HOLD_UP', '')\n"
+            "if hold_up and args[:2] == ['compose', 'up'] and args[-1:] == ['artex']:\n"
+            "    time.sleep(float(hold_up))\n"
+            "if args[:1] == ['build'] and '-t' in args:\n"
+            "    remember_image(args[args.index('-t') + 1])\n"
+            "if args[:2] == ['compose', 'build'] and os.environ.get('TEST_POSTGRES_LOCAL_BUILD') == '1':\n"
+            "    remember_image('postgres:local-only')\n"
         )
         docker.chmod(0o755)
         (self.root / "scripts" / "check_postgres_version.sh").write_text(
@@ -584,6 +673,27 @@ class DockerUpdateTests(unittest.TestCase):
             if line.strip() and not line.lstrip().startswith("#")
         ]
         self.assertIn("backups", patterns)
+        self.assertIn(".env", patterns)
+        self.assertIn(".env.*", patterns)
+        self.assertIn("!.env.example", patterns)
+        self.assertIn("config.json", patterns)
+
+        from fnmatch import fnmatch
+
+        def excluded(name):
+            ignored = False
+            for pattern in patterns:
+                negate = pattern.startswith("!")
+                token = pattern[1:] if negate else pattern
+                if fnmatch(name, token):
+                    ignored = not negate
+            return ignored
+
+        self.assertTrue(excluded("backups"))
+        self.assertTrue(excluded(".env"))
+        self.assertTrue(excluded(".env.local"))
+        self.assertTrue(excluded("config.json"))
+        self.assertFalse(excluded(".env.example"))
 
     def test_lock_directory_checks_do_not_need_gnu_stat(self):
         # macOS stat is BSD stat, which has no -c option.
@@ -1333,6 +1443,110 @@ class DockerUpdateTests(unittest.TestCase):
             (self.root / ".env").read_text(),
             "POSTGRES_PASSWORD=fixture-only\nPOSTGRES_IMAGE=postgres:17-alpine\n",
         )
+
+    def test_image_pin_keeps_volume_selected_by_compose_env_files(self):
+        env = self.env.copy()
+        env.pop("COMPOSE_FILE", None)
+        override = self.root / "volume-override.yml"
+        override.write_text("volumes:\n  pgdata:\n    name: existing_database\n")
+        envfile = self.root / "cutover.env"
+        envfile.write_text(f"COMPOSE_FILE={override}\n")
+        env["COMPOSE_ENV_FILES"] = str(envfile)
+        env["TEST_VOLUME_LOG"] = str(self.root / "volumes.log")
+        env["TEST_COMPOSE_LOG"] = str(self.root / "compose.log")
+        result, calls = self.run_script(env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["preflight"], calls)
+        names = [
+            line.split(" ", 1)[1]
+            for line in (self.root / "volumes.log").read_text().splitlines()
+            if line.startswith("config ")
+        ]
+        self.assertGreaterEqual(len(names), 2)
+        self.assertEqual(set(names), {"existing_database"})
+        rendered = (self.root / "compose.log").read_text()
+        self.assertIn("existing_database", rendered)
+        self.assertNotIn("reviewproject_pgdata", rendered)
+
+    def test_local_only_postgres_image_is_not_pulled_before_its_build(self):
+        env = self.env.copy()
+        env["TEST_POSTGRES_LOCAL_BUILD"] = "1"
+        env["TEST_CACHED_IMAGES"] = "unrelated:cached"
+        env["TEST_PULL_FAIL"] = "1"
+        result, calls = self.run_script("install.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        image_log = (self.root / "images.log").read_text()
+        self.assertIn("inspect postgres:local-only", image_log)
+        self.assertIn("inspect artex-ymh-lock:local", image_log)
+        self.assertNotIn("pull ", image_log)
+        self.assertFalse(any(call[:3] == ["compose", "build", "postgres"] for call in calls))
+        lock_build = next(
+            i for i, call in enumerate(calls)
+            if call[:1] == ["build"] and "artex-ymh-lock:local" in call
+        )
+        project_build = calls.index(["compose", "build"])
+        self.assertLess(lock_build, project_build)
+        self.assertIn(["preflight"], calls)
+
+    def test_killed_shell_during_compose_up_keeps_the_lock(self):
+        env = self.env.copy()
+        env["TEST_HOLD_UP"] = "2"
+        env["TEST_BUILD_TAG_LOG"] = str(self.root / "tags.log")
+        proc = subprocess.Popen(
+            ["bash", str(self.root / "update.sh")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=self.root,
+        )
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        proc.stdin.write("1\n")
+        proc.stdin.flush()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            text = (self.root / "tags.log").read_text() if (self.root / "tags.log").exists() else ""
+            if any(line.startswith("up ") for line in text.splitlines()):
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("compose up did not start")
+        proc.kill()
+        proc.wait(timeout=5)
+        lock = self.lock_store(env) / self.network_name(env)
+        labels = json.loads((lock / "labels").read_text())
+        children = Path(labels["artex.lock/piddir"], "children").read_text().split()
+        self.assertTrue(children)
+        self.assertTrue(any(Path("/proc", pid).is_dir() for pid in children))
+        second_env = env.copy()
+        second_env.pop("TEST_HOLD_UP", None)
+        second = subprocess.Popen(
+            ["bash", str(self.root / "update.sh")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=second_env,
+            cwd=self.root,
+        )
+        self.addCleanup(lambda: second.poll() is None and second.kill())
+        second.stdin.write("1\n")
+        second.stdin.flush()
+        window = time.monotonic() + 1
+        while time.monotonic() < window:
+            lines = (self.root / "tags.log").read_text().splitlines()
+            builds = [line for line in lines if line.startswith("build ")]
+            ups = [line for line in lines if line.startswith("up ")]
+            self.assertEqual(len(builds), 1)
+            self.assertEqual(len(ups), 1)
+            self.assertIsNone(second.poll())
+            time.sleep(0.05)
+        stdout, stderr = second.communicate(timeout=15)
+        self.assertEqual(second.returncode, 0, stderr)
+        self.assertIn("更新完成", stdout)
+        ups = [line for line in (self.root / "tags.log").read_text().splitlines() if line.startswith("up ")]
+        self.assertGreaterEqual(len(ups), 2)
 
 
 if __name__ == "__main__":

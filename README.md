@@ -81,8 +81,10 @@ journalctl -u artex -f
 git clone https://github.com/r0th-m/artex-ymh.git
 cd artex-ymh
 cp .env.example .env   # 填 POSTGRES_PASSWORD(不要用 # 字符)
-bash scripts/check_postgres_version.sh && docker compose up -d --build
+./install.sh
 ```
+
+`./install.sh` 的 Docker 安装顺序是：先构建已启用的服务（包含本机 Dockerfile 构建的 PostgreSQL 镜像），把构建得到的 PostgreSQL 镜像钉成镜像 ID，用这个 ID 做大版本预检，再以 `--no-build` 和 `--pull never` 启动。预检看到的镜像就是随后启动的镜像。
 
 PostgreSQL 預設使用 16，以相容既有資料 volume。Compose 將 `PGDATA` 固定在具名 volume 的
 掛載點 `/var/lib/postgresql/data`；不要改成官方 PostgreSQL 18 映像的預設路徑

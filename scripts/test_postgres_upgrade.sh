@@ -20,6 +20,18 @@ projects=("$project16" "$project17" "$project_mount" "$project_partial" "$projec
 
 # Explicit files exclude the operator's default override; the forced volume name
 # and project names make cleanup independent of any deployed ARTEX instance.
+# The inherited file simulates a checkout whose pgdata volume is backed by a
+# host directory. The rehearsal file replaces that volume outright so the
+# resolved config cannot keep driver_opts.device.
+cat > "$TEST_DIR/compose.inherited-driver.yml" <<'YAML'
+volumes:
+  pgdata:
+    driver: local
+    driver_opts:
+      type: none
+      device: /var/lib/artex/production-data
+      o: bind
+YAML
 cat > "$TEST_DIR/compose.test.yml" <<'YAML'
 services:
   postgres:
@@ -29,11 +41,12 @@ services:
       timeout: 3s
       retries: 60
 volumes:
-  pgdata:
+  pgdata: !override
     name: ${COMPOSE_PROJECT_NAME}_pgdata
+    driver: local
     external: false
 YAML
-export COMPOSE_FILE="$ROOT/docker-compose.yml:$TEST_DIR/compose.test.yml"
+export COMPOSE_FILE="$ROOT/docker-compose.yml:$TEST_DIR/compose.inherited-driver.yml:$TEST_DIR/compose.test.yml"
 base_compose_files="$COMPOSE_FILE"
 export COMPOSE_PATH_SEPARATOR=:
 export COMPOSE_PROJECT_NAME="$project16"
@@ -64,6 +77,22 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+assert_rehearsal_volume_is_independent() {
+  docker compose config --format json | python3 -c '
+import json, os, sys
+doc = json.load(sys.stdin)
+vol = (doc.get("volumes") or {}).get("pgdata") or {}
+opts = vol.get("driver_opts") or {}
+expected = os.environ["COMPOSE_PROJECT_NAME"] + "_pgdata"
+if vol.get("name") != expected or opts:
+    sys.stderr.write("rehearsal volume inherited driver options: %r\n" % (vol,))
+    sys.exit(1)
+rendered = json.dumps(doc)
+if "/var/lib/artex/production-data" in rendered:
+    sys.stderr.write("rehearsal volume still points at the deployment directory\n")
+    sys.exit(1)
+'
+}
 check_version() { bash "$ROOT/scripts/check_postgres_version.sh"; }
 start_postgres() { docker compose up -d --no-deps --wait --wait-timeout 120 postgres; }
 sql() {
@@ -133,6 +162,7 @@ else:
 ')"
 [[ "$configured_pgdata" == /var/lib/postgresql/data ]] \
   || fail "PGDATA is not on the named volume: ${configured_pgdata:-<unset>}"
+assert_rehearsal_volume_is_independent
 check_version
 start_postgres
 [[ "$(sql 'SHOW server_version_num')" == 16???? ]] || fail 'fresh deployment did not start PG16'

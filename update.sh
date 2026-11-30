@@ -29,15 +29,16 @@ update_docker(){
   # artex-ymh:local is one mutable tag for the whole Docker daemon. Hold the
   # lock across the whole build-and-deploy sequence so another checkout cannot
   # finish a build last and start this checkout's container from that image.
+  [ -f .env ] || die "未找到 .env，请先运行 ./install.sh 完成首次部署"
   acquire_update_lock
   # Deploy the tag this invocation builds. The lock reaper can drop a dead
   # shell while that shell's compose build is still running; the surviving
-  # build then only retags its own reference.
+  # build then only retags its own reference. Image pins are applied to the
+  # project Compose has already resolved, including COMPOSE_ENV_FILES.
   pin_artex_image
 
   command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 \
     || die "未检测到 docker / docker compose，请先用 ./install.sh 安装部署"
-  [ -f .env ] || die "未找到 .env，请先运行 ./install.sh 完成首次部署"
 
   # Freeze PostgreSQL at its current image ID before the ARTEX build.
   # A retag of the mutable name during that build must not replace the
@@ -51,10 +52,12 @@ update_docker(){
   info "从当前源码重建 ARTEX 镜像…"
   docker compose build artex
   info "启动 PostgreSQL 并等待健康检查…"
-  docker compose up -d --no-deps --no-build --pull never --wait --wait-timeout 120 postgres
+  run_locked docker compose up -d --no-deps --no-build --pull never --wait --wait-timeout 120 postgres
   info "重建 ARTEX（启动时应用 schema 变更）…"
   # 防止 up artex 经 depends_on 再次重建 postgres 或其他本地定制服务。
-  docker compose up -d --no-deps --no-build --pull never artex
+  # run_locked keeps the update lock until this child exits, including
+  # when the shell that started it is killed.
+  run_locked docker compose up -d --no-deps --no-build --pull never artex
   publish_deployed_artex
   ok "更新完成 → http://localhost:8787"
   info "查看日志：docker compose logs -f artex"
