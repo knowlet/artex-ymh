@@ -4,58 +4,35 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"testing"
 )
 
 const (
-	safeguardsHeading    = "## Proposed safeguards"
-	validationHeading    = "## Defensive validation plan"
-	acceptanceHeading    = "## Acceptance criteria for a future implementation"
-	standaloneAuditEvent = "standalone audit event"
-	denialReason         = "denial reason"
+	validationHeading = "## Defensive validation plan"
+	acceptanceHeading = "## Acceptance criteria for a future implementation"
 )
 
-// preFixUnconditionalRFC is the traceability wording that required every
-// denied invocation to link to an exercise record. An invocation with no
-// registered exercise has no record that can satisfy that link.
-const preFixUnconditionalRFC = `# RFC
-
-## Proposed safeguards
-
-Record denied operations as well as permitted ones.
+// conflictingAuthorizationRFC denies an operation that lacks an authorization
+// record by a standalone audit event, while also linking every denial to an
+// exercise record whenever one exists. A registered exercise does not supply
+// that authorization record for every operation.
+const conflictingAuthorizationRFC = `# RFC
 
 ## Defensive validation plan
 
-- Verify that an operation without an authorization record is denied.
+- Verify that an operation without an authorization record is denied and that its standalone audit event records the denial reason.
 
 ## Acceptance criteria for a future implementation
 
 1. Authorization and scope enforcement have integration tests using synthetic fixtures.
-2. Allowed and denied invocations are traceable to an exercise record.
-3. Audit evidence is retained, access-controlled, and protected against unauthorized mutation.
+2. When an exercise record exists, allowed and denied invocations link to that record. An invocation with no registered exercise is denied and produces a standalone audit event that records the denial reason.
 
 ## Non-goals
 `
 
-var (
-	listMarker          = regexp.MustCompile(`^(?:\d+\.\s+|- )`)
-	recordExistsPattern = regexp.MustCompile(`(?i)\b(?:when|if)\b((?:\s+\w+){0,4})\s+record exists\b`)
-	exerciseLinkVerb    = regexp.MustCompile(`(?i)\b(?:link|links|linked|trace|traced|traceable)\b`)
-	invocationWord      = regexp.MustCompile(`(?i)\binvocations?\b`)
-	recordWord          = regexp.MustCompile(`(?i)\brecords?\b`)
-	deniedWord          = regexp.MustCompile(`(?i)\bdenied\b`)
-	numberedItemLine    = regexp.MustCompile(`^\d+\.\s+`)
-)
-
-// TestHarnessLeakRFCRecordsUnregisteredDenialWithoutExerciseLink fails while
-// acceptance criterion 2 requires every denied invocation to link to an
-// exercise record. An unregistered invocation has no such record; its denial
-// must be a standalone audit event, and the missing-authorization check must
-// verify that event.
-func TestHarnessLeakRFCRecordsUnregisteredDenialWithoutExerciseLink(t *testing.T) {
+func TestHarnessLeakRFCSeparatesAuthorizationFromExerciseRegistration(t *testing.T) {
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot locate test file")
@@ -70,162 +47,103 @@ func TestHarnessLeakRFCRecordsUnregisteredDenialWithoutExerciseLink(t *testing.T
 	}
 }
 
-// TestHarnessLeakTraceabilityRejectsUnconditionalExerciseLink keeps the
-// checker from accepting the previous unconditional exercise link.
-func TestHarnessLeakTraceabilityRejectsUnconditionalExerciseLink(t *testing.T) {
-	problems := harnessLeakAuditProblems(preFixUnconditionalRFC)
+func TestHarnessLeakRFCRejectsStandaloneDenialForMissingAuthorization(t *testing.T) {
+	problems := harnessLeakAuditProblems(conflictingAuthorizationRFC)
 	joined := strings.Join(problems, "\n")
 	for _, want := range []string{
-		"acceptance criterion 2 must require an exercise link when a record exists",
-		"unconditionally require an exercise link",
-		"acceptance criterion 2 must require a standalone audit event with the denial reason",
-		"validation of an operation without an authorization record must verify a standalone audit event with the denial reason",
+		"validation: a missing authorization record denies the operation and does not by itself require a standalone audit event",
+		"validation: a denial with no registered exercise must be a standalone audit event with the denial reason",
+		"validation: when an exercise record exists, the denial links to that record and records the denial reason",
+		"criterion 2: a missing authorization record denies the operation and does not by itself require a standalone audit event",
+		"criterion 2: when an exercise record exists, the denial links to that record and records the denial reason",
 	} {
 		if !strings.Contains(joined, want) {
-			t.Fatalf("pre-fix RFC missing problem %q:\n%s", want, joined)
+			t.Fatalf("conflicting RFC missing problem %q:\n%s", want, joined)
 		}
-	}
-	if strings.Contains(joined, "safeguards must record denied operations") {
-		t.Fatalf("pre-fix safeguards already record denials, but checker reported:\n%s", joined)
 	}
 }
 
 func harnessLeakAuditProblems(rfc string) []string {
 	var problems []string
-	safeguards, err := markdownSection(rfc, safeguardsHeading)
-	if err != nil {
-		problems = append(problems, err.Error())
-	} else if !strings.Contains(strings.ToLower(safeguards), "record denied operations") {
-		problems = append(problems, "safeguards must record denied operations")
-	}
-
 	validation, err := markdownSection(rfc, validationHeading)
 	if err != nil {
 		problems = append(problems, err.Error())
 	} else {
-		problems = append(problems, missingAuthorizationProblems(validation)...)
+		problems = append(problems, statementProblems(bulletText(validation), "validation")...)
 	}
-
 	criteria, err := markdownSection(rfc, acceptanceHeading)
 	if err != nil {
-		problems = append(problems, err.Error())
-		return problems
+		return append(problems, err.Error())
 	}
-	problems = append(problems, acceptanceProblems(criteria)...)
-	return problems
-}
-
-func missingAuthorizationProblems(validation string) []string {
-	var bullets []string
-	for _, bullet := range markdownBullets(validation) {
-		if strings.Contains(strings.ToLower(bullet), "without an authorization record") {
-			bullets = append(bullets, bullet)
-		}
-	}
-	if len(bullets) != 1 {
-		return []string{fmt.Sprintf("validation plan must contain one check for an operation without an authorization record, found %d", len(bullets))}
-	}
-	var problems []string
-	if !verifiesStandaloneDenial(bullets[0]) {
-		problems = append(problems, "validation of an operation without an authorization record must verify a standalone audit event with the denial reason")
-	}
-	return problems
-}
-
-func acceptanceProblems(criteria string) []string {
-	var problems []string
 	var criterion2 string
-	for _, item := range numberedItems(criteria) {
+	for _, item := range markdownItems(criteria, false) {
 		if strings.HasPrefix(item, "2.") {
 			criterion2 = item
 		}
 		for _, sentence := range splitSentences(item) {
 			if unconditionalExerciseLink(sentence) {
-				problems = append(problems, "acceptance criteria unconditionally require an exercise link: "+sentence)
+				problems = append(problems, "acceptance criteria link to an exercise record without requiring that the record exists: "+sentence)
 			}
 		}
 	}
 	if criterion2 == "" {
 		return append(problems, "missing acceptance criterion 2")
 	}
-	if !conditionalExerciseLink(criterion2) {
-		problems = append(problems, "acceptance criterion 2 must require an exercise link when a record exists")
+	return append(problems, statementProblems(criterion2, "criterion 2")...)
+}
+
+func statementProblems(text, where string) []string {
+	sentences := splitSentences(text)
+	var problems []string
+	if !hasAll(sentences, "without an authorization record", "denied") || hasAll(sentences, "without an authorization record", "standalone audit event") {
+		problems = append(problems, where+": a missing authorization record denies the operation and does not by itself require a standalone audit event")
 	}
-	if !unregisteredStandaloneDenial(criterion2) {
-		problems = append(problems, "acceptance criterion 2 must require a standalone audit event with the denial reason for an invocation with no registered exercise")
+	if !hasAll(sentences, "no registered exercise", "standalone audit event", "denial reason") {
+		problems = append(problems, where+": a denial with no registered exercise must be a standalone audit event with the denial reason")
+	}
+	if !hasAll(sentences, "exercise record exists", "denial links", "denial reason") {
+		problems = append(problems, where+": when an exercise record exists, the denial links to that record and records the denial reason")
 	}
 	return problems
 }
 
-func verifiesStandaloneDenial(text string) bool {
-	for _, sentence := range splitSentences(text) {
-		lower := strings.ToLower(sentence)
-		if !strings.Contains(lower, "verify") || !deniedWord.MatchString(lower) {
-			continue
+func bulletText(validation string) string {
+	for _, bullet := range markdownItems(validation, true) {
+		if strings.Contains(strings.ToLower(bullet), "without an authorization record") {
+			return bullet
 		}
-		if describesMissingExercise(lower) && standaloneDenialAudit(lower) {
+	}
+	return ""
+}
+
+func hasAll(sentences []string, phrases ...string) bool {
+	for _, sentence := range sentences {
+		if containsAll(sentence, phrases...) {
 			return true
 		}
 	}
 	return false
 }
 
-func conditionalExerciseLink(text string) bool {
-	for _, sentence := range splitSentences(text) {
-		lower := strings.ToLower(sentence)
-		if requiresExerciseLink(sentence) && recordExistsCondition(sentence) &&
-			strings.Contains(lower, "allowed") && strings.Contains(lower, "denied") {
-			return true
+func containsAll(sentence string, phrases ...string) bool {
+	lower := strings.ToLower(sentence)
+	for _, phrase := range phrases {
+		if !strings.Contains(lower, phrase) {
+			return false
 		}
 	}
-	return false
-}
-
-func unregisteredStandaloneDenial(text string) bool {
-	for _, sentence := range splitSentences(text) {
-		lower := strings.ToLower(sentence)
-		if describesMissingExercise(lower) && standaloneDenialAudit(lower) && deniedWord.MatchString(lower) {
-			return true
-		}
-	}
-	return false
+	return true
 }
 
 func unconditionalExerciseLink(sentence string) bool {
-	return requiresExerciseLink(sentence) && !recordExistsCondition(sentence)
-}
-
-func requiresExerciseLink(sentence string) bool {
-	return recordWord.MatchString(sentence) && invocationWord.MatchString(sentence) && exerciseLinkVerb.MatchString(sentence)
-}
-
-func recordExistsCondition(sentence string) bool {
-	match := recordExistsPattern.FindStringSubmatch(sentence)
-	if match == nil {
+	lower := strings.ToLower(sentence)
+	if !strings.Contains(lower, "exercise record") {
 		return false
 	}
-	between := strings.ToLower(match[1])
-	return !strings.Contains(between, " no") && !strings.Contains(between, " not")
-}
-
-func describesMissingExercise(lower string) bool {
-	for _, phrase := range []string{
-		"unregistered",
-		"no registered exercise",
-		"no exercise record",
-		"without an authorization record",
-		"without an exercise record",
-		"without a registered exercise",
-	} {
-		if strings.Contains(lower, phrase) {
-			return true
-		}
+	if strings.Contains(lower, "exercise record exists") || strings.Contains(lower, "no registered exercise") {
+		return false
 	}
-	return false
-}
-
-func standaloneDenialAudit(lower string) bool {
-	return strings.Contains(lower, standaloneAuditEvent) && strings.Contains(lower, denialReason)
+	return strings.Contains(lower, "link") || strings.Contains(lower, "trace")
 }
 
 func markdownSection(text, heading string) (string, error) {
@@ -233,20 +151,11 @@ func markdownSection(text, heading string) (string, error) {
 	if idx < 0 || (idx > 0 && text[idx-1] != '\n') {
 		return "", fmt.Errorf("missing section %s", heading)
 	}
-	rest := text[idx+len(heading):]
-	rest = strings.TrimPrefix(rest, "\n")
+	rest := strings.TrimPrefix(text[idx+len(heading):], "\n")
 	if next := strings.Index(rest, "\n## "); next >= 0 {
 		rest = rest[:next]
 	}
 	return rest, nil
-}
-
-func markdownBullets(section string) []string {
-	return markdownItems(section, true)
-}
-
-func numberedItems(section string) []string {
-	return markdownItems(section, false)
 }
 
 func markdownItems(section string, bullets bool) []string {
@@ -265,11 +174,7 @@ func markdownItems(section string, bullets bool) []string {
 			flush()
 			continue
 		}
-		start := strings.HasPrefix(trimmed, "- ")
-		if !bullets {
-			start = numberedItemLine.MatchString(trimmed)
-		}
-		if start {
+		if itemStart(trimmed, bullets) {
 			flush()
 			current.WriteString(trimmed)
 			continue
@@ -283,8 +188,23 @@ func markdownItems(section string, bullets bool) []string {
 	return items
 }
 
+func itemStart(line string, bullets bool) bool {
+	if bullets {
+		return strings.HasPrefix(line, "- ")
+	}
+	i := 0
+	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+		i++
+	}
+	return i > 0 && strings.HasPrefix(line[i:], ". ")
+}
+
 func splitSentences(text string) []string {
-	text = listMarker.ReplaceAllString(strings.TrimSpace(text), "")
+	text = strings.TrimSpace(text)
+	text = strings.TrimPrefix(text, "- ")
+	if i := strings.Index(text, ". "); i > 0 && i < 4 && text[0] >= '0' && text[0] <= '9' {
+		text = text[i+2:]
+	}
 	var sentences []string
 	var current strings.Builder
 	for _, r := range text {

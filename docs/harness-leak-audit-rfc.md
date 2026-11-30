@@ -21,7 +21,7 @@ Use an isolated, owner-controlled test fixture with a local mock service and syn
 
 - Run an authorized exercise and verify that a permitted operation and its audit event can be correlated end to end.
 - Verify that an operation outside the approved scope is denied before execution and that its denial remains auditable.
-- Verify that an operation without an authorization record is denied and that its standalone audit event records the denial reason.
+- Verify that an operation without an authorization record is denied. Verify that a denial with no registered exercise is recorded as a standalone audit event with the denial reason. Verify that, when an exercise record exists, the denial links to that record and records the denial reason.
 - Verify that model-generated output cannot bypass scope enforcement or alter the audit trail.
 - Verify that synthetic intent markers visible in fixture logs remain available to the SOC, and that investigation can distinguish authorized exercises from suspicious activity using the exercise registry.
 - Evaluate false positives with unrelated numeric identifiers. Require corroborating context before linking incidents; do not equate a numeric counter with attack count or operator identity.
@@ -29,7 +29,7 @@ Use an isolated, owner-controlled test fixture with a local mock service and syn
 ## Acceptance criteria for a future implementation
 
 1. Authorization and scope enforcement have integration tests using synthetic fixtures.
-2. When an exercise record exists, allowed and denied invocations link to that record. An invocation with no registered exercise is denied and produces a standalone audit event that records the denial reason.
+2. An operation without an authorization record is denied. A denial with no registered exercise is recorded as a standalone audit event with the denial reason. When an exercise record exists, the denial links to that record and records the denial reason.
 3. Audit evidence is retained, access-controlled, and protected against unauthorized mutation.
 4. Defensive telemetry is preserved and a blue-team reviewer can validate correlation in the fixture.
 5. Any implementation PR includes test results and a separate review of authorization, audit integrity, and data handling.
