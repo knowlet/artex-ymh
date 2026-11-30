@@ -123,6 +123,11 @@ func TestApprovalAdvisoryModelSettingsRejectInvalid(t *testing.T) {
 func TestApprovalAdvisorySystemOneAPIAndPersistentCache(t *testing.T) {
 	p := &advisoryFake{}
 	s, h, id, token := advisoryAPIFixture(t, p)
+	var initialSource string
+	var initiallyUndecided bool
+	if err := s.m.pg.QueryRow(`SELECT decision_source,decided_at IS NULL FROM intercept_pending WHERE id=$1`, id).Scan(&initialSource, &initiallyUndecided); err != nil || !initiallyUndecided {
+		t.Fatal("invalid pending approval fixture", err)
+	}
 	var calls atomic.Int32
 	systemOneAPIConfig(t, s, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -160,7 +165,7 @@ func TestApprovalAdvisorySystemOneAPIAndPersistentCache(t *testing.T) {
 		t.Fatal("probability and confidence were conflated")
 	}
 	var untouched bool
-	if err := s.m.pg.QueryRow(`SELECT decision_source='' AND decided_at IS NULL FROM intercept_pending WHERE id=$1`, id).Scan(&untouched); err != nil || !untouched {
+	if err := s.m.pg.QueryRow(`SELECT decision_source=$2 AND decided_at IS NULL FROM intercept_pending WHERE id=$1`, id, initialSource).Scan(&untouched); err != nil || !untouched {
 		t.Fatal("advisory acquired approval authority")
 	}
 	if w := advisoryRequest(h, id, token, "GET", ""); w.Code != 200 || calls.Load() != 1 || !strings.Contains(w.Body.String(), `"probabilities"`) {
