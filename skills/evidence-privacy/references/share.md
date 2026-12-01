@@ -12,7 +12,7 @@ artex evidence har-summary < capture.har > summary.json
 
 ## Limits
 
-`encoding/json` 比對鍵名時不分大小寫。同一物件裡若同時有 `status` 與 `STATUS`，後出現的值會被採用。
+`encoding/json` 比對鍵名時不分大小寫。同一物件裡若 `status` 與 `STATUS` 都能解碼成整數，後出現的值會被採用。任一處型別不符（例如 `"STATUS":"503","status":200`）則整份輸入被拒絕。
 
 摘要不含 URL、原始 header、cookie、request/response body、時間、使用者資料、網路位址或自訂 HAR 欄位。它並不是重新產生的 HAR，也不是充分的漏洞證據。統計仍可能揭露活動量或行為分布，對外分享前須確認接收者與資料分類。
 

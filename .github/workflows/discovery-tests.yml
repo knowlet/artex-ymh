@@ -11,6 +11,7 @@ on:
       - 'cmd/artex/intel*'
       - 'cmd/artex/evidence*'
       - 'skills/evidence-privacy/**'
+      - 'enrich/**'
       - 'cmd/artex/main.go'
       - 'tools/**'
       - 'packaging/projectdiscovery-lock.json'
@@ -93,5 +94,22 @@ jobs:
       - name: Evidence summary with no network
         run: |
           printf '%s' '{"log":{"entries":[]}}' > /tmp/empty.har
-          sudo unshare -n /tmp/artex-ci evidence har-summary < /tmp/empty.har > /tmp/har-summary.json
+          go tool nm /tmp/artex-ci > /tmp/artex-ci.nm
+          if grep -q -F 'github.com/projectdiscovery/cdncheck' /tmp/artex-ci.nm; then
+            echo 'cdncheck is linked' >&2
+            exit 1
+          fi
+          # unshare -n makes a failed dial look like success. Record connect and sendto.
+          sudo apt-get install -y --no-install-recommends strace
+          sudo unshare -n strace -f -e trace=connect,sendto -o /tmp/har-summary.strace /tmp/artex-ci evidence har-summary < /tmp/empty.har > /tmp/har-summary.json
           printf '%s\n' '{"mode":"aggregate-metadata-only","entries":0,"counts":[]}' | cmp - /tmp/har-summary.json
+          net=0
+          sudo grep -E 'sa_family=AF_INET' /tmp/har-summary.strace || net=$?
+          if [ "$net" -eq 0 ]; then
+            echo 'AF_INET or AF_INET6 connect or sendto attempted' >&2
+            exit 1
+          fi
+          if [ "$net" -ne 1 ]; then
+            echo "failed to read strace log (exit $net)" >&2
+            exit 1
+          fi

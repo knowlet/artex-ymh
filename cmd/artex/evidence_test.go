@@ -56,8 +56,9 @@ func TestEvidenceHARNoResponseAndBOM(t *testing.T) {
 }
 
 func TestEvidenceHARSizeBoundary(t *testing.T) {
+	const limit = 16 << 20
 	const body = `{"log":{"entries":[]}}`
-	exact := append([]byte(body), bytes.Repeat([]byte{' '}, maxHARBytes-len(body))...)
+	exact := append([]byte(body), bytes.Repeat([]byte{' '}, limit-len(body))...)
 	var out, stderr bytes.Buffer
 	if code := runEvidence([]string{"har-summary"}, bytes.NewReader(exact), &out, &stderr); code != 0 || stderr.Len() != 0 || out.String() != "{\"mode\":\"aggregate-metadata-only\",\"entries\":0,\"counts\":[]}\n" {
 		t.Fatalf("16MiB exit=%d out=%q err=%q len=%d", code, out.String(), stderr.String(), len(exact))
