@@ -144,6 +144,42 @@ ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value)
 	return err
 }
 
+// InsertSchedState inserts key when it is absent. inserted is false when the
+// row already exists; the existing value is left unchanged.
+func (d *DB) InsertSchedState(key, value string) (inserted bool, err error) {
+	res, err := d.Exec(`INSERT INTO scheduler_state(key, value) VALUES ($1, $2)
+ON CONFLICT (key) DO NOTHING`, key, value)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// Now returns the database clock used by completed_at stamps (transaction now()).
+func (d *DB) Now() (time.Time, error) {
+	var now time.Time
+	err := d.QueryRow(`SELECT now()`).Scan(&now)
+	return now, err
+}
+
+// TaskCompletedAt returns a task's completed_at. ok is false when the row is
+// missing or the stamp is NULL.
+func (d *DB) TaskCompletedAt(id int64) (time.Time, bool, error) {
+	var at sql.NullTime
+	err := d.QueryRow(`SELECT completed_at FROM tasks WHERE id=$1`, id).Scan(&at)
+	if err == sql.ErrNoRows {
+		return time.Time{}, false, nil
+	}
+	if err != nil || !at.Valid {
+		return time.Time{}, false, err
+	}
+	return at.Time, true, nil
+}
+
 // ---------- event queries (cross-exploration, for the scheduler) ----------
 
 // TaskEvent is a finding/goal event carrying the owning task's info, used to
@@ -189,25 +225,33 @@ ORDER BY n.id`, lastID)
 	return out, rows.Err()
 }
 
-// TimedOutTasksSince returns tasks that reached status='timeout' with id > lastID,
-// ordered by id (monotonic watermark → no double-fire across restarts).
-func (d *DB) TimedOutTasksSince(lastID int64) ([]TaskEvent, error) {
+// TimeoutTask is a live task in status timeout. CompletedAt is the cursor key.
+type TimeoutTask struct {
+	ID          int64
+	Description string
+	Goal        string
+	CompletedAt time.Time
+}
+
+// TasksTimedOutAfter returns live timeout tasks strictly after the
+// (completed_at, id) cursor, ordered by that same key. A NULL completed_at has
+// no position in the order and is omitted; production status transitions stamp it.
+func (d *DB) TasksTimedOutAfter(completedAt time.Time, id int64) ([]TimeoutTask, error) {
 	rows, err := d.Query(`
-SELECT id, description, goal FROM tasks
-WHERE status='timeout' AND deleted_at IS NULL AND id > $1
-ORDER BY id`, lastID)
+SELECT id, description, goal, completed_at FROM tasks
+WHERE status='timeout' AND deleted_at IS NULL AND completed_at IS NOT NULL
+  AND (completed_at, id) > ($1::timestamptz, $2::bigint)
+ORDER BY completed_at, id`, completedAt, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []TaskEvent{}
+	out := []TimeoutTask{}
 	for rows.Next() {
-		var e TaskEvent
-		if err := rows.Scan(&e.NodeID, &e.TaskDesc, &e.TaskGoal); err != nil {
+		var e TimeoutTask
+		if err := rows.Scan(&e.ID, &e.Description, &e.Goal, &e.CompletedAt); err != nil {
 			return nil, err
 		}
-		e.TaskID = e.NodeID // task id doubles as NodeID for the watermark
-		e.Summary = e.TaskGoal
 		out = append(out, e)
 	}
 	return out, rows.Err()

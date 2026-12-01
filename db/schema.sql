@@ -546,6 +546,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_alive  ON tasks(created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)          WHERE deleted_at IS NULL;
+-- on_task_timeout polls (completed_at, id) past a cursor.
+CREATE INDEX IF NOT EXISTS idx_tasks_timeout_cursor ON tasks (completed_at, id)
+    WHERE status = 'timeout' AND deleted_at IS NULL AND completed_at IS NOT NULL;
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;
 CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE PROCEDURE set_updated_at();
