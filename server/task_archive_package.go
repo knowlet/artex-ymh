@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	archiveDirMode  = 0o700
-	archiveFileMode = 0o600
-	maxArchiveFiles = 1_000_000
-	maxArchiveBytes = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
+	archiveDirMode        = 0o700
+	archiveFileMode       = 0o600
+	archiveJournalVersion = 1
+	maxArchiveFiles       = 1_000_000
+	maxArchiveBytes       = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
 )
 
 type archiveFileMove struct {
@@ -34,6 +35,7 @@ type archiveFileMove struct {
 }
 
 type archiveStageJournal struct {
+	Version   int               `json:"version"`
 	ArchiveID int64             `json:"archive_id"`
 	TaskID    string            `json:"task_id"`
 	Moves     []archiveFileMove `json:"moves"`
@@ -135,6 +137,12 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 		if err := json.Unmarshal(raw, &stage.journal); err != nil {
 			return nil, fmt.Errorf("read task archive staging journal: %w", err)
 		}
+		if stage.journal.Version != archiveJournalVersion {
+			return nil, fmt.Errorf("task archive stage %d was written by an older build", archiveID)
+		}
+		if stage.journal.ArchiveID != archiveID || stage.journal.TaskID != taskID {
+			return nil, fmt.Errorf("task archive journal %d/%s does not match job %d/%s", stage.journal.ArchiveID, stage.journal.TaskID, archiveID, taskID)
+		}
 		// The journal is written before the first rename, so its presence does not mean
 		// the payload is complete: a previous round may have failed mid-loop with a
 		// rollback that itself errored, which leaves the root in place. Replay the moves
@@ -143,8 +151,7 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 			return nil, err
 		}
 		if err := stage.applyMoves(); err != nil {
-			_ = cleanupUncommittedArchive(dataDir, stage)
-			return nil, err
+			return nil, errors.Join(err, cleanupUncommittedArchive(dataDir, stage))
 		}
 		return stage, nil
 	} else if !os.IsNotExist(err) {
@@ -153,7 +160,7 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	if err := os.MkdirAll(filepath.Join(stage.payload, "files"), archiveDirMode); err != nil {
 		return nil, err
 	}
-	stage.journal = archiveStageJournal{ArchiveID: archiveID, TaskID: taskID}
+	stage.journal = archiveStageJournal{Version: archiveJournalVersion, ArchiveID: archiveID, TaskID: taskID}
 	targets := []archiveFileMove{}
 	taskDir := filepath.Join(dataDir, "tasks", taskID)
 	if _, err := os.Lstat(taskDir); err == nil {
@@ -176,23 +183,19 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 			Source: filepath.Join(transcriptDir, name), Relative: filepath.Join("files", "transcripts", name),
 		})
 	}
-	// JSON replaces an invalid UTF-8 byte with U+FFFD. A journal written that
-	// way cannot name the real path, and rollback then deletes the stage that
-	// holds the only copy. Refuse before the first rename, with nothing moved.
+	// A journal can only store UTF-8. Refuse an id or a recorded root that is
+	// not, before the first rename, so the journal names every path literally.
 	if err := rejectNonUTF8ArchivePaths(taskID, targets); err != nil {
-		_ = cleanupUncommittedArchive(dataDir, stage)
-		return nil, err
+		return nil, errors.Join(err, cleanupUncommittedArchive(dataDir, stage))
 	}
 	// Persist the complete plan before the first rename. Recovery can therefore
 	// roll back any prefix of the moves after an abrupt process termination.
 	stage.journal.Moves = targets
 	if err := writeArchiveJournal(journalPath, stage.journal); err != nil {
-		_ = cleanupUncommittedArchive(dataDir, stage)
-		return nil, err
+		return nil, errors.Join(err, cleanupUncommittedArchive(dataDir, stage))
 	}
 	if err := stage.applyMoves(); err != nil {
-		_ = cleanupUncommittedArchive(dataDir, stage)
-		return nil, err
+		return nil, errors.Join(err, cleanupUncommittedArchive(dataDir, stage))
 	}
 	return stage, nil
 }
@@ -256,12 +259,6 @@ func (s *taskArchiveFileStage) restoreMoves() error {
 	for _, move := range moves {
 		staged := filepath.Join(s.payload, move.Relative)
 		if _, err := os.Lstat(staged); os.IsNotExist(err) {
-			// A previous journal stored an invalid UTF-8 byte as U+FFFD.
-			// The staged tree still holds the original name, so a missing
-			// replacement path is not "the rename never happened".
-			if strings.ContainsRune(move.Source, utf8.RuneError) || strings.ContainsRune(move.Relative, utf8.RuneError) {
-				errs = append(errs, fmt.Errorf("archive journal path replaced an invalid UTF-8 byte and is missing: %s", move.Relative))
-			}
 			continue
 		} else if err != nil {
 			errs = append(errs, err)
@@ -523,6 +520,12 @@ func recoverTaskArchiveStages(dataDir string, pg taskArchiveLookup) error {
 			// An empty object decodes with archive id 0. That is not this
 			// directory, and it must not be treated as a missing archive row.
 			errs = append(errs, fmt.Errorf("task archive stage %s has journal archive id %d", entry.Name(), journal.ArchiveID))
+			continue
+		}
+		if journal.Version != archiveJournalVersion {
+			// An older journal may record a path the JSON encoder replaced.
+			// Leave the directory. Do not interpret the paths.
+			log.Printf("[task-archive] leaving stage %s written by an older build", root)
 			continue
 		}
 		archive, getErr := pg.GetTaskArchive(journal.ArchiveID)

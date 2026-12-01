@@ -159,6 +159,11 @@ func TestTaskArchiveStageJournalRollsBackInterruptedMoves(t *testing.T) {
 	if len(journal.Moves) != 2 {
 		t.Fatalf("journal moves=%d, want 2", len(journal.Moves))
 	}
+	// Leave only the first recorded rename applied. The second root stays at its source.
+	pending := journal.Moves[1]
+	if err := os.Rename(filepath.Join(stage.payload, pending.Relative), pending.Source); err != nil {
+		t.Fatal(err)
+	}
 	recovered := &taskArchiveFileStage{root: stage.root, payload: stage.payload, journal: journal}
 	if err := cleanupUncommittedArchive(dataDir, recovered); err != nil {
 		t.Fatal(err)
@@ -498,6 +503,7 @@ func TestRecoverCommittedArchiveStageIsRemoved(t *testing.T) {
 				archive = &copied
 			}
 			journal := archiveStageJournal{
+				Version:   archiveJournalVersion,
 				ArchiveID: 7,
 				TaskID:    "42",
 				Moves: []archiveFileMove{{
@@ -600,23 +606,27 @@ func TestRejectNonUTF8ArchivePaths(t *testing.T) {
 	}
 }
 
-func TestRecoverReplacementByteKeepsStage(t *testing.T) {
+func TestRecoverLiteralReplacementSkipsUnappliedMove(t *testing.T) {
 	dataDir := t.TempDir()
+	name := "exp73-" + string(utf8.RuneError) + ".jsonl"
+	transcript := filepath.Join(dataDir, "transcripts", name)
+	if err := os.MkdirAll(filepath.Dir(transcript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "9")
-	kept := filepath.Join(root, "payload", "files", "transcripts", "kept.jsonl")
-	if err := os.MkdirAll(filepath.Dir(kept), 0o700); err != nil {
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(kept, []byte("only"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	replaced := "exp73-" + string(utf8.RuneError) + ".jsonl"
 	journal := archiveStageJournal{
+		Version:   archiveJournalVersion,
 		ArchiveID: 9,
 		TaskID:    "42",
 		Moves: []archiveFileMove{{
-			Source:   filepath.Join(dataDir, "transcripts", replaced),
-			Relative: filepath.Join("files", "transcripts", replaced),
+			Source:   transcript,
+			Relative: filepath.Join("files", "transcripts", name),
 		}},
 	}
 	if err := writeArchiveJournal(filepath.Join(root, "journal.json"), journal); err != nil {
@@ -625,13 +635,14 @@ func TestRecoverReplacementByteKeepsStage(t *testing.T) {
 	lookup := archiveLookupFunc(func(int64) (*pgdb.TaskArchive, error) {
 		return &pgdb.TaskArchive{State: pgdb.ArchiveFailed}, nil
 	})
-	if err := recoverTaskArchiveStages(dataDir, lookup); err == nil {
-		t.Fatal("missing U+FFFD path was treated as success")
+	if err := recoverTaskArchiveStages(dataDir, lookup); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(kept); err != nil || string(got) != "only" {
-		t.Fatalf("stage copy = %q, %v", got, err)
+	got, err := os.ReadFile(transcript)
+	if err != nil || string(got) != "kept" {
+		t.Fatalf("transcript = %q, %v", got, err)
 	}
-	if _, err := os.Lstat(filepath.Join(root, "journal.json")); err != nil {
-		t.Fatalf("journal was deleted: %v", err)
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("stage after recovery err=%v", err)
 	}
 }
