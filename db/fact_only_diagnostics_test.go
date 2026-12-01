@@ -5,7 +5,7 @@ import "testing"
 func TestCountFactOnlyTerminalIntents(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable: %v", err)
+		t.Fatal(err)
 	}
 	defer d.Close()
 
