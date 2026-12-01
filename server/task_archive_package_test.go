@@ -646,3 +646,150 @@ func TestRecoverLiteralReplacementSkipsUnappliedMove(t *testing.T) {
 		t.Fatalf("stage after recovery err=%v", err)
 	}
 }
+
+func writeUnversionedJournal(t *testing.T, path string, archiveID int64, taskID string, moves []archiveFileMove) {
+	t.Helper()
+	body := struct {
+		ArchiveID int64             `json:"archive_id"`
+		TaskID    string            `json:"task_id"`
+		Moves     []archiveFileMove `json:"moves"`
+	}{archiveID, taskID, moves}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnversionedASCIIJournalRecovers(t *testing.T) {
+	t.Run("interrupted", func(t *testing.T) {
+		dataDir := t.TempDir()
+		source := filepath.Join(dataDir, "tasks", "42")
+		root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "9")
+		staged := filepath.Join(root, "payload", "files", "tasks", "42", "evidence.txt")
+		if err := os.MkdirAll(filepath.Dir(staged), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(staged, []byte("evidence"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeUnversionedJournal(t, filepath.Join(root, "journal.json"), 9, "42", []archiveFileMove{{
+			Source: source, Relative: filepath.Join("files", "tasks", "42"),
+		}})
+		lookup := archiveLookupFunc(func(int64) (*pgdb.TaskArchive, error) {
+			return &pgdb.TaskArchive{State: pgdb.ArchiveFailed}, nil
+		})
+		if err := recoverTaskArchiveStages(dataDir, lookup); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(source, "evidence.txt"))
+		if err != nil || string(got) != "evidence" {
+			t.Fatalf("workspace = %q, %v", got, err)
+		}
+		if _, err := os.Lstat(root); !os.IsNotExist(err) {
+			t.Fatalf("stage after recovery err=%v", err)
+		}
+	})
+
+	t.Run("retry", func(t *testing.T) {
+		dataDir := t.TempDir()
+		source := filepath.Join(dataDir, "tasks", "42")
+		if err := os.MkdirAll(source, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(source, "evidence.txt"), []byte("evidence"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "9")
+		writeUnversionedJournal(t, filepath.Join(root, "journal.json"), 9, "42", []archiveFileMove{{
+			Source: source, Relative: filepath.Join("files", "tasks", "42"),
+		}})
+		stage, err := stageTaskArchiveFiles(dataDir, 9, "42", 73)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(stage.payload, "files", "tasks", "42", "evidence.txt"))
+		if err != nil || string(got) != "evidence" {
+			t.Fatalf("resumed workspace = %q, %v", got, err)
+		}
+	})
+
+	t.Run("deleted row", func(t *testing.T) {
+		dataDir := t.TempDir()
+		root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "9")
+		kept := filepath.Join(root, "payload", "files", "tasks", "42", "evidence.txt")
+		if err := os.MkdirAll(filepath.Dir(kept), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(kept, []byte("copy"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeUnversionedJournal(t, filepath.Join(root, "journal.json"), 9, "42", []archiveFileMove{{
+			Source: filepath.Join(dataDir, "tasks", "42"), Relative: filepath.Join("files", "tasks", "42"),
+		}})
+		if err := recoverTaskArchiveStages(dataDir, archiveLookupFunc(func(int64) (*pgdb.TaskArchive, error) {
+			return nil, nil
+		})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(root); !os.IsNotExist(err) {
+			t.Fatalf("stage after the row was deleted err=%v", err)
+		}
+	})
+}
+
+func TestUnversionedReplacementJournalIsKept(t *testing.T) {
+	dataDir := t.TempDir()
+	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "9")
+	kept := filepath.Join(root, "payload", "files", "transcripts", "kept.jsonl")
+	if err := os.MkdirAll(filepath.Dir(kept), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kept, []byte("only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name := "exp73-" + string(utf8.RuneError) + ".jsonl"
+	writeUnversionedJournal(t, filepath.Join(root, "journal.json"), 9, "42", []archiveFileMove{{
+		Source:   filepath.Join(dataDir, "transcripts", name),
+		Relative: filepath.Join("files", "transcripts", name),
+	}})
+	lookup := archiveLookupFunc(func(int64) (*pgdb.TaskArchive, error) {
+		return &pgdb.TaskArchive{State: pgdb.ArchiveFailed}, nil
+	})
+	if err := recoverTaskArchiveStages(dataDir, lookup); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(kept); err != nil || string(got) != "only" {
+		t.Fatalf("stage copy = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "journal.json")); err != nil {
+		t.Fatalf("journal was deleted: %v", err)
+	}
+}
+
+func TestUnknownJournalVersionIsLeft(t *testing.T) {
+	dataDir := t.TempDir()
+	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", "9")
+	kept := filepath.Join(root, "payload", "only-copy.txt")
+	if err := os.MkdirAll(filepath.Dir(kept), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kept, []byte("only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"version":2,"archive_id":9,"moves":"not-an-array"}`)
+	if err := os.WriteFile(filepath.Join(root, "journal.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverTaskArchiveStages(dataDir, readyArchiveLookup{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(kept); err != nil || string(got) != "only" {
+		t.Fatalf("stage copy = %q, %v", got, err)
+	}
+}

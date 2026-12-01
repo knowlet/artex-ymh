@@ -137,8 +137,13 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 		if err := json.Unmarshal(raw, &stage.journal); err != nil {
 			return nil, fmt.Errorf("read task archive staging journal: %w", err)
 		}
-		if stage.journal.Version != archiveJournalVersion {
-			return nil, fmt.Errorf("task archive stage %d was written by an older build", archiveID)
+		if stage.journal.Version != 0 && stage.journal.Version != archiveJournalVersion {
+			return nil, fmt.Errorf("task archive stage %d has journal version %d", archiveID, stage.journal.Version)
+		}
+		// An unversioned journal has the same shape. A recorded U+FFFD is the
+		// one case that may be a byte the old encoder replaced, so leave it.
+		if archiveJournalReplaced(stage.journal) {
+			return nil, fmt.Errorf("task archive stage %d records a replaced byte", archiveID)
 		}
 		if stage.journal.ArchiveID != archiveID || stage.journal.TaskID != taskID {
 			return nil, fmt.Errorf("task archive journal %d/%s does not match job %d/%s", stage.journal.ArchiveID, stage.journal.TaskID, archiveID, taskID)
@@ -227,6 +232,20 @@ func (s *taskArchiveFileStage) applyMoves() error {
 		}
 	}
 	return nil
+}
+
+// archiveJournalReplaced reports an unversioned journal whose recorded path
+// contains U+FFFD. A version 1 journal may name that character literally.
+func archiveJournalReplaced(journal archiveStageJournal) bool {
+	if journal.Version != 0 {
+		return false
+	}
+	for _, move := range journal.Moves {
+		if strings.ContainsRune(move.Source, utf8.RuneError) || strings.ContainsRune(move.Relative, utf8.RuneError) {
+			return true
+		}
+	}
+	return false
 }
 
 func rejectNonUTF8ArchivePaths(taskID string, moves []archiveFileMove) error {
@@ -510,22 +529,32 @@ func recoverTaskArchiveStages(dataDir string, pg taskArchiveLookup) error {
 			errs = append(errs, err)
 			continue
 		}
+		var header struct {
+			Version   int   `json:"version"`
+			ArchiveID int64 `json:"archive_id"`
+		}
+		if err := json.Unmarshal(raw, &header); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		stageID, parseErr := strconv.ParseInt(entry.Name(), 10, 64)
+		if parseErr != nil || stageID <= 0 || header.ArchiveID != stageID {
+			// An empty object decodes with archive id 0. That is not this
+			// directory, and it must not be treated as a missing archive row.
+			errs = append(errs, fmt.Errorf("task archive stage %s has journal archive id %d", entry.Name(), header.ArchiveID))
+			continue
+		}
+		if header.Version != 0 && header.Version != archiveJournalVersion {
+			log.Printf("[task-archive] leaving stage %s with journal version %d", root, header.Version)
+			continue
+		}
 		var journal archiveStageJournal
 		if err := json.Unmarshal(raw, &journal); err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		stageID, parseErr := strconv.ParseInt(entry.Name(), 10, 64)
-		if parseErr != nil || stageID <= 0 || journal.ArchiveID != stageID {
-			// An empty object decodes with archive id 0. That is not this
-			// directory, and it must not be treated as a missing archive row.
-			errs = append(errs, fmt.Errorf("task archive stage %s has journal archive id %d", entry.Name(), journal.ArchiveID))
-			continue
-		}
-		if journal.Version != archiveJournalVersion {
-			// An older journal may record a path the JSON encoder replaced.
-			// Leave the directory. Do not interpret the paths.
-			log.Printf("[task-archive] leaving stage %s written by an older build", root)
+		if archiveJournalReplaced(journal) {
+			log.Printf("[task-archive] leaving stage %s whose journal records U+FFFD", root)
 			continue
 		}
 		archive, getErr := pg.GetTaskArchive(journal.ArchiveID)
