@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -38,6 +39,9 @@ func runEvidence(args []string, in io.Reader, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "evidence: unreadable or oversized HAR (16 MiB maximum)")
 		return 1
 	}
+	if bytes.HasPrefix(data, []byte{0xEF, 0xBB, 0xBF}) {
+		data = data[3:]
+	}
 	var doc struct {
 		Log *struct {
 			Entries *[]struct {
@@ -66,6 +70,10 @@ func runEvidence(args []string, in io.Reader, out, errOut io.Writer) int {
 			return 1
 		}
 		status := *entry.Response.Status
+		// Playwright records -1 when the request failed before any response.
+		if status == -1 {
+			status = 0
+		}
 		if status != 0 && (status < 100 || status > 599) {
 			fmt.Fprintln(errOut, "evidence: invalid HTTP status")
 			return 1

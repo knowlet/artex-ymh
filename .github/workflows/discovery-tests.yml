@@ -90,3 +90,8 @@ jobs:
           go build -o /tmp/artex-ci ./cmd/artex
           /tmp/artex-ci intel status --data-pack packaging/discovery-data-manifest.json
           /tmp/artex-ci intel search --data-pack packaging/discovery-data-manifest.json --cve CVE-2021-44228
+      - name: Evidence summary with no network
+        run: |
+          printf '%s' '{"log":{"entries":[]}}' > /tmp/empty.har
+          sudo unshare -n /tmp/artex-ci evidence har-summary < /tmp/empty.har > /tmp/har-summary.json
+          printf '%s\n' '{"mode":"aggregate-metadata-only","entries":0,"counts":[]}' | cmp - /tmp/har-summary.json

@@ -24,7 +24,7 @@ func TestEvidenceHARRejectsInvalid(t *testing.T) {
 		`{"log":{"entries":[{"request":{"method":"GET"},"response":{"status":999}}]}}`,
 		`{"log":{"entries":[{"request":{"method":"GET"},"response":{}}]}}`,
 		`{"log":{"entries":[{"request":{"method":"GET"},"response":{"status":"SECRET_TYPE"}}]}}`,
-		`{"log":{"entries":[]}} {}`, strings.Repeat("x", maxHARBytes+1),
+		`{"log":{"entries":[]}} {}`,
 	} {
 		var out, stderr bytes.Buffer
 		if code := runEvidence([]string{"har-summary"}, strings.NewReader(input), &out, &stderr); code != 1 || out.Len() != 0 || strings.Contains(stderr.String(), "SECRET") {
@@ -41,5 +41,30 @@ func TestEvidenceHAREmptyAndUsage(t *testing.T) {
 	out.Reset()
 	if code := runEvidence([]string{"har-summary", "extra"}, strings.NewReader(""), &out, &stderr); code != 2 || out.Len() != 0 {
 		t.Fatalf("invalid usage exit=%d output=%q", code, out.String())
+	}
+}
+
+func TestEvidenceHARNoResponseAndBOM(t *testing.T) {
+	const input = `{"log":{"entries":[{"request":{"method":"GET"},"response":{"status":200}},{"request":{"method":"POST"},"response":{"status":-1}}]}}`
+	const want = `{"mode":"aggregate-metadata-only","entries":2,"counts":[{"method":"GET","status":200,"count":1},{"method":"POST","status":0,"count":1}]}` + "\n"
+	for _, in := range []string{input, "\uFEFF" + input} {
+		var out, stderr bytes.Buffer
+		if code := runEvidence([]string{"har-summary"}, strings.NewReader(in), &out, &stderr); code != 0 || out.String() != want || stderr.Len() != 0 {
+			t.Fatalf("exit=%d out=%q err=%q", code, out.String(), stderr.String())
+		}
+	}
+}
+
+func TestEvidenceHARSizeBoundary(t *testing.T) {
+	const body = `{"log":{"entries":[]}}`
+	exact := append([]byte(body), bytes.Repeat([]byte{' '}, maxHARBytes-len(body))...)
+	var out, stderr bytes.Buffer
+	if code := runEvidence([]string{"har-summary"}, bytes.NewReader(exact), &out, &stderr); code != 0 || stderr.Len() != 0 || out.String() != "{\"mode\":\"aggregate-metadata-only\",\"entries\":0,\"counts\":[]}\n" {
+		t.Fatalf("16MiB exit=%d out=%q err=%q len=%d", code, out.String(), stderr.String(), len(exact))
+	}
+	out.Reset()
+	stderr.Reset()
+	if code := runEvidence([]string{"har-summary"}, bytes.NewReader(append(exact, ' ')), &out, &stderr); code != 1 || out.Len() != 0 {
+		t.Fatalf("16MiB+1 exit=%d out=%q err=%q", code, out.String(), stderr.String())
 	}
 }

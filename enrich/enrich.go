@@ -1,6 +1,6 @@
 // Package enrich is the engine-side (non-AI) asset auto-completion layer described
 // in docs/资产模型与自动关联设计.md §5: an async worker pool that resolves domains
-// (dnsx) and probes web assets (HTTP, through the recording proxy) and writes the
+// and probes web assets (HTTP, through the recording proxy) and writes the
 // results back into the asset graph — creating IP/port nodes, resolves/exposes
 // edges, and filling attrs.dns / attrs.http. DNS is ungated; HTTP probing is gated
 // by RoE (§5.2).
@@ -26,7 +26,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 
 	"github.com/miekg/dns"
-	"github.com/projectdiscovery/dnsx/libs/dnsx"
+	"github.com/projectdiscovery/retryabledns"
 )
 
 type jobKind int
@@ -45,7 +45,7 @@ type job struct {
 // Engine owns the resolver, the proxy-routed HTTP client, and the worker pool.
 type Engine struct {
 	as     *db.AssetStore
-	resolv *dnsx.DNSX
+	resolv *retryabledns.Client
 	client *http.Client
 
 	jobs   chan job
@@ -68,15 +68,27 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 	if workers <= 0 {
 		workers = 4
 	}
-	resolv, err := dnsx.New(dnsx.Options{
-		BaseResolvers: dnsx.DefaultResolvers,
-		MaxRetries:    3,
-		QuestionTypes: []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME},
-		Timeout:       4 * time.Second,
+	// Same resolver list and retries as dnsx.DefaultResolvers / dnsx.New.
+	// Importing dnsx also links cdncheck, whose init dials before main.
+	resolv, err := retryabledns.NewWithOptions(retryabledns.Options{
+		BaseResolvers: []string{
+			"udp:1.1.1.1:53",
+			"udp:1.0.0.1:53",
+			"udp:8.8.8.8:53",
+			"udp:8.8.4.4:53",
+			"udp:9.9.9.9:53",
+			"udp:149.112.112.112:53",
+			"udp:208.67.222.222:53",
+			"udp:208.67.220.220:53",
+		},
+		MaxRetries: 3,
+		Timeout:    4 * time.Second,
 	})
 	if err != nil {
-		log.Printf("[enrich] dnsx 初始化失败，DNS 解析停用：%v", err)
+		log.Printf("[enrich] DNS 初始化失败，DNS 解析停用：%v", err)
 		resolv = nil
+	} else {
+		resolv.TCPFallback = true
 	}
 	e := &Engine{
 		as:     as,
@@ -185,7 +197,7 @@ func (e *Engine) doDNS(id int64, host string) {
 	if e.resolv == nil {
 		return
 	}
-	data, err := e.resolv.QueryMultiple(host)
+	data, err := e.resolv.QueryMultiple(host, []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME})
 	if err != nil || data == nil {
 		return
 	}
