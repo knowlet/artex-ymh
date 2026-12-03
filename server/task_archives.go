@@ -148,7 +148,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	}
 	defer func() {
 		if !committed {
-			runErr = errors.Join(runErr, fileStage.rollback())
+			runErr = errors.Join(runErr, cleanupUncommittedArchive(s.m.dir, fileStage))
 		}
 	}()
 	streamPath := filepath.Join(fileStage.payload, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))
@@ -193,12 +193,6 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	removePackage := true
-	defer func() {
-		if removePackage {
-			_ = os.Remove(archivePath)
-		}
-	}()
 	var trafficStage *traffic.HostDeleteStage
 	if s.m.traffic != nil && len(snapshot.ExclusiveHosts) > 0 {
 		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_traffic", 68)
@@ -217,7 +211,6 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		return err
 	}
 	committed = true
-	removePackage = false
 	if trafficStage != nil {
 		if err := trafficStage.Commit(); err != nil {
 			warning := "归档已完成，但独占流量热存储清理失败（归档包仍可恢复）：" + err.Error()

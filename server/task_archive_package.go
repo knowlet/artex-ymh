@@ -12,18 +12,21 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	archiveDirMode  = 0o700
-	archiveFileMode = 0o600
-	maxArchiveFiles = 1_000_000
-	maxArchiveBytes = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
+	archiveDirMode        = 0o700
+	archiveFileMode       = 0o600
+	archiveJournalVersion = 1
+	maxArchiveFiles       = 1_000_000
+	maxArchiveBytes       = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
 )
 
 type archiveFileMove struct {
@@ -32,6 +35,7 @@ type archiveFileMove struct {
 }
 
 type archiveStageJournal struct {
+	Version   int               `json:"version"`
 	ArchiveID int64             `json:"archive_id"`
 	TaskID    string            `json:"task_id"`
 	Moves     []archiveFileMove `json:"moves"`
@@ -61,24 +65,42 @@ type taskArchiveRestoreFiles struct {
 	done      bool
 }
 
+// writeArchiveJournal publishes value by renaming a complete temporary file
+// over path. The destination is never opened with O_TRUNC: a crash while the
+// temporary file is being written leaves the previous journal readable.
 func writeArchiveJournal(path string, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, archiveFileMode)
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(raw); err != nil {
-		_ = file.Close()
+	tmpName := tmp.Name()
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	return file.Close()
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	published = true
+	return syncArchiveDir(dir)
 }
 
 func taskArchiveRoot(dataDir string) string {
@@ -89,13 +111,42 @@ func taskArchivePath(dataDir string, archiveID int64, taskID string) string {
 	return filepath.Join(taskArchiveRoot(dataDir), fmt.Sprintf("task-%s-%d.tar.zst", taskID, archiveID))
 }
 
+// makePrivateArchiveDir creates path and forces mode 0700. The stage is
+// private to the archiver. MkdirAll applies the process umask, so the
+// directory is chmod'd after it exists. On Windows, Chmod only clears the
+// read-only bit, so the directory keeps the parent ACL.
+func makePrivateArchiveDir(path string) error {
+	if err := os.MkdirAll(path, archiveDirMode); err != nil {
+		return err
+	}
+	return os.Chmod(path, archiveDirMode)
+}
+
 func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explorationID int64) (*taskArchiveFileStage, error) {
-	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", strconv.FormatInt(archiveID, 10))
+	staging := filepath.Join(taskArchiveRoot(dataDir), ".staging")
+	root := filepath.Join(staging, strconv.FormatInt(archiveID, 10))
+	if err := makePrivateArchiveDir(staging); err != nil {
+		return nil, err
+	}
+	if err := makePrivateArchiveDir(root); err != nil {
+		return nil, err
+	}
 	stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload")}
 	journalPath := filepath.Join(root, "journal.json")
 	if raw, err := os.ReadFile(journalPath); err == nil {
 		if err := json.Unmarshal(raw, &stage.journal); err != nil {
 			return nil, fmt.Errorf("read task archive staging journal: %w", err)
+		}
+		if stage.journal.Version != 0 && stage.journal.Version != archiveJournalVersion {
+			return nil, fmt.Errorf("task archive stage %d has journal version %d", archiveID, stage.journal.Version)
+		}
+		// An unversioned journal has the same shape. A recorded U+FFFD is the
+		// one case that may be a byte the old encoder replaced, so leave it.
+		if archiveJournalReplaced(stage.journal) {
+			return nil, fmt.Errorf("task archive stage %d records a replaced byte", archiveID)
+		}
+		if stage.journal.ArchiveID != archiveID || stage.journal.TaskID != taskID {
+			return nil, fmt.Errorf("task archive journal %d/%s does not match job %d/%s", stage.journal.ArchiveID, stage.journal.TaskID, archiveID, taskID)
 		}
 		// The journal is written before the first rename, so its presence does not mean
 		// the payload is complete: a previous round may have failed mid-loop with a
@@ -105,8 +156,7 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 			return nil, err
 		}
 		if err := stage.applyMoves(); err != nil {
-			_ = stage.rollback()
-			return nil, err
+			return nil, errors.Join(err, cleanupUncommittedArchive(dataDir, stage))
 		}
 		return stage, nil
 	} else if !os.IsNotExist(err) {
@@ -115,7 +165,7 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	if err := os.MkdirAll(filepath.Join(stage.payload, "files"), archiveDirMode); err != nil {
 		return nil, err
 	}
-	stage.journal = archiveStageJournal{ArchiveID: archiveID, TaskID: taskID}
+	stage.journal = archiveStageJournal{Version: archiveJournalVersion, ArchiveID: archiveID, TaskID: taskID}
 	targets := []archiveFileMove{}
 	taskDir := filepath.Join(dataDir, "tasks", taskID)
 	if _, err := os.Lstat(taskDir); err == nil {
@@ -138,16 +188,19 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 			Source: filepath.Join(transcriptDir, name), Relative: filepath.Join("files", "transcripts", name),
 		})
 	}
+	// A journal can only store UTF-8. Refuse an id or a recorded root that is
+	// not, before the first rename, so the journal names every path literally.
+	if err := rejectNonUTF8ArchivePaths(taskID, targets); err != nil {
+		return nil, errors.Join(err, cleanupUncommittedArchive(dataDir, stage))
+	}
 	// Persist the complete plan before the first rename. Recovery can therefore
 	// roll back any prefix of the moves after an abrupt process termination.
 	stage.journal.Moves = targets
 	if err := writeArchiveJournal(journalPath, stage.journal); err != nil {
-		_ = stage.rollback()
-		return nil, err
+		return nil, errors.Join(err, cleanupUncommittedArchive(dataDir, stage))
 	}
 	if err := stage.applyMoves(); err != nil {
-		_ = stage.rollback()
-		return nil, err
+		return nil, errors.Join(err, cleanupUncommittedArchive(dataDir, stage))
 	}
 	return stage, nil
 }
@@ -181,13 +234,48 @@ func (s *taskArchiveFileStage) applyMoves() error {
 	return nil
 }
 
-func (s *taskArchiveFileStage) rollback() error {
-	if s == nil || s.done {
+// archiveJournalReplaced reports an unversioned journal whose recorded path
+// contains U+FFFD. A version 1 journal may name that character literally.
+func archiveJournalReplaced(journal archiveStageJournal) bool {
+	if journal.Version != 0 {
+		return false
+	}
+	for _, move := range journal.Moves {
+		if strings.ContainsRune(move.Source, utf8.RuneError) || strings.ContainsRune(move.Relative, utf8.RuneError) {
+			return true
+		}
+	}
+	return false
+}
+
+func rejectNonUTF8ArchivePaths(taskID string, moves []archiveFileMove) error {
+	if !utf8.ValidString(taskID) {
+		return fmt.Errorf("task archive id is not valid UTF-8: %q", taskID)
+	}
+	for _, move := range moves {
+		if !utf8.ValidString(move.Source) || !utf8.ValidString(move.Relative) {
+			return fmt.Errorf("task archive path is not valid UTF-8: %q", move.Source)
+		}
+	}
+	return nil
+}
+
+// restoreMoves puts recorded roots back at their source paths and leaves the
+// stage journal in place. Deleting the journal is a separate step: recovery
+// still needs it if a package file cannot be removed.
+func (s *taskArchiveFileStage) restoreMoves() error {
+	if s == nil {
 		return nil
 	}
+	// A recorded root that lives inside another recorded root has to move
+	// back first. Restoring the parent first would carry the child out of
+	// the stage, and the child's recorded path would no longer exist.
+	moves := append([]archiveFileMove(nil), s.journal.Moves...)
+	sort.SliceStable(moves, func(i, j int) bool {
+		return archiveMoveDepth(moves[i].Relative) > archiveMoveDepth(moves[j].Relative)
+	})
 	var errs []error
-	for i := len(s.journal.Moves) - 1; i >= 0; i-- {
-		move := s.journal.Moves[i]
+	for _, move := range moves {
 		staged := filepath.Join(s.payload, move.Relative)
 		if _, err := os.Lstat(staged); os.IsNotExist(err) {
 			continue
@@ -210,13 +298,32 @@ func (s *taskArchiveFileStage) rollback() error {
 			errs = append(errs, err)
 		}
 	}
-	if len(errs) == 0 {
-		if err := os.RemoveAll(s.root); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	s.done = true
 	return errors.Join(errs...)
+}
+
+// cleanupUncommittedArchive is the only cleanup for an archive that did not
+// commit. Live failure and startup recovery both use it: restore the roots,
+// remove both package names, and delete the stage journal last. The journal
+// stays when either earlier step fails, so a later startup can finish.
+func cleanupUncommittedArchive(dataDir string, stage *taskArchiveFileStage) error {
+	if stage == nil || stage.done {
+		return nil
+	}
+	restoreErr := stage.restoreMoves()
+	removeErr := removeUncommittedArchivePackage(dataDir, stage.journal)
+	var stageErr error
+	if restoreErr == nil && removeErr == nil {
+		stageErr = os.RemoveAll(stage.root)
+	}
+	stage.done = true
+	return errors.Join(restoreErr, removeErr, stageErr)
+}
+
+func archiveMoveDepth(relative string) int {
+	if relative == "" {
+		return 0
+	}
+	return strings.Count(relative, string(os.PathSeparator)) + 1
 }
 
 func (s *taskArchiveFileStage) commit() error {
@@ -386,7 +493,11 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 // recoverTaskArchiveStages resolves file renames left by an interrupted archive.
 // A committed cold task already has a verified package, so stale staging can be
 // discarded; otherwise files are moved back before the persistent job retries.
-func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
+type taskArchiveLookup interface {
+	GetTaskArchive(id int64) (*pgdb.TaskArchive, error)
+}
+
+func recoverTaskArchiveStages(dataDir string, pg taskArchiveLookup) error {
 	parent := filepath.Join(taskArchiveRoot(dataDir), ".staging")
 	entries, err := os.ReadDir(parent)
 	if os.IsNotExist(err) {
@@ -418,9 +529,32 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, err)
 			continue
 		}
+		var header struct {
+			Version   int   `json:"version"`
+			ArchiveID int64 `json:"archive_id"`
+		}
+		if err := json.Unmarshal(raw, &header); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		stageID, parseErr := strconv.ParseInt(entry.Name(), 10, 64)
+		if parseErr != nil || stageID <= 0 || header.ArchiveID != stageID {
+			// An empty object decodes with archive id 0. That is not this
+			// directory, and it must not be treated as a missing archive row.
+			errs = append(errs, fmt.Errorf("task archive stage %s has journal archive id %d", entry.Name(), header.ArchiveID))
+			continue
+		}
+		if header.Version != 0 && header.Version != archiveJournalVersion {
+			log.Printf("[task-archive] leaving stage %s with journal version %d", root, header.Version)
+			continue
+		}
 		var journal archiveStageJournal
 		if err := json.Unmarshal(raw, &journal); err != nil {
 			errs = append(errs, err)
+			continue
+		}
+		if archiveJournalReplaced(journal) {
+			log.Printf("[task-archive] leaving stage %s whose journal records U+FFFD", root)
 			continue
 		}
 		archive, getErr := pg.GetTaskArchive(journal.ArchiveID)
@@ -428,21 +562,49 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, getErr)
 			continue
 		}
-		if archive != nil && archive.State == pgdb.ArchiveReady {
+		// A committed archive, or a row removed after restore or delete, has
+		// already left the package or the restored workspace as the copy that
+		// matters. Deleting the stage does not roll those files back and does
+		// not remove the package a queued restore still needs.
+		if archive == nil || taskArchiveStageCommitted(archive.State) {
 			if err := os.RemoveAll(root); err != nil {
 				errs = append(errs, err)
 			}
 			continue
 		}
 		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal}
-		if err := stage.rollback(); err != nil {
+		if err := cleanupUncommittedArchive(dataDir, stage); err != nil {
 			errs = append(errs, err)
-		}
-		if archive != nil && archive.ArchivePath != "" {
-			_ = os.Remove(archive.ArchivePath)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func removeUncommittedArchivePackage(dataDir string, journal archiveStageJournal) error {
+	if journal.ArchiveID <= 0 || journal.TaskID == "" {
+		return fmt.Errorf("task archive journal %d has no package name", journal.ArchiveID)
+	}
+	path := taskArchivePath(dataDir, journal.ArchiveID, journal.TaskID)
+	var errs []error
+	for _, name := range []string{path, path + ".partial"} {
+		if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// taskArchiveStageCommitted reports whether the archive row already has a
+// package that is the source of truth. An interrupted archive is not in one
+// of these states, and its stage is rolled back instead of deleted.
+func taskArchiveStageCommitted(state string) bool {
+	switch state {
+	case pgdb.ArchiveReady, pgdb.RestoreQueued, pgdb.Restoring, pgdb.RestoreFailed,
+		pgdb.DeleteQueued, pgdb.Deleting, pgdb.DeleteFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
@@ -519,6 +681,66 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 	return staged, false, nil
 }
 
+func logTaskArchiveSkipSymlink(path string) {
+	log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", path)
+}
+
+func logTaskArchiveSkipSpecial(path string) {
+	log.Printf("[task-archive] 跳过非普通文件（归档不支持）：%s", path)
+}
+
+func writeTaskArchiveHeader(w *tar.Writer, info fs.FileInfo, relative string) error {
+	header, err := tar.FileInfoHeader(info, "")
+	if err != nil {
+		return err
+	}
+	header.Name = filepath.ToSlash(relative)
+	return w.WriteHeader(header)
+}
+
+// archivePayloadFiles walks payloadDir with filepath.WalkDir. WalkDir keeps
+// a name that is not valid UTF-16, which a map keyed by a decoded UTF-16
+// string does not. A symlink, FIFO, socket, or device is left out. The
+// archive format cannot restore those, and opening a FIFO can block the
+// single archive worker. Anything else is archived as a file or directory.
+func archivePayloadFiles(w *tar.Writer, payloadDir string, originalSize *int64) error {
+	return filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		relative, err := filepath.Rel(payloadDir, current)
+		if err != nil || relative == "." {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		mode := info.Mode()
+		if mode&os.ModeSymlink != 0 {
+			logTaskArchiveSkipSymlink(current)
+			return nil
+		}
+		if mode&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice) != 0 {
+			logTaskArchiveSkipSpecial(current)
+			return nil
+		}
+		if err := writeTaskArchiveHeader(w, info, relative); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		*originalSize += info.Size()
+		input, err := os.Open(current)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(w, input)
+		return errors.Join(copyErr, input.Close())
+	})
+}
+
 func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
 	if snapshot == nil {
 		return 0, 0, "", errors.New("nil task archive snapshot")
@@ -565,45 +787,7 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		return 0, 0, "", err
 	}
 	tarWriter := tar.NewWriter(encoder)
-	walkErr := filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		relative, err := filepath.Rel(payloadDir, current)
-		if err != nil || relative == "." {
-			return err
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			// 归档格式端到端只支持普通文件与目录（解包端对其它类型直接报错），
-			// 无法还原符号链接。跳过而非整包失败：不读取链接目标(lstat，不越出目录树)，
-			// 也不写入 symlink 条目；链接指向树内时目标文件本身仍会被单独遍历归档。
-			log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", current)
-			return nil
-		}
-		header, err := tar.FileInfoHeader(info, "")
-		if err != nil {
-			return err
-		}
-		header.Name = filepath.ToSlash(relative)
-		if err := tarWriter.WriteHeader(header); err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		originalSize += info.Size()
-		input, err := os.Open(current)
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(tarWriter, input)
-		closeErr := input.Close()
-		return errors.Join(copyErr, closeErr)
-	})
+	walkErr := archivePayloadFiles(tarWriter, payloadDir, &originalSize)
 	if walkErr != nil {
 		_ = tarWriter.Close()
 		_ = encoder.Close()
@@ -688,26 +872,8 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 		if relative, err := filepath.Rel(destination, target); err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("unsafe task archive target %q", header.Name)
 		}
-		switch header.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(target, archiveDirMode); err != nil {
-				return err
-			}
-		case tar.TypeReg, tar.TypeRegA:
-			if err := os.MkdirAll(filepath.Dir(target), archiveDirMode); err != nil {
-				return err
-			}
-			output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(header.Mode)&0o777)
-			if err != nil {
-				return err
-			}
-			_, copyErr := io.CopyN(output, tarReader, header.Size)
-			closeErr := output.Close()
-			if err := errors.Join(copyErr, closeErr); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("unsupported task archive entry type %d", header.Typeflag)
+		if err := extractArchiveEntry(destination, clean, header, tarReader); err != nil {
+			return err
 		}
 	}
 	return nil
