@@ -23,15 +23,25 @@ type Scheduler struct {
 	s    *Server
 	pg   *db.DB
 	tick time.Duration
+	// timeoutInit is the cursor chosen while the row is missing. A failed
+	// insert retries this value instead of sampling a later cutoff.
+	timeoutInit *timeoutCursor
 }
 
 const (
 	schedKeyLastFinding    = "last_finding_id"    // watermark: max finding node id fired for
 	schedKeyFiredGoals     = "fired_goals"        // JSON array of goal node ids already fired
-	schedKeyLastTimeout    = "last_timeout_id"    // watermark: max task id fired for task timeout
+	schedKeyTimeoutCursor  = "timeout_cursor"     // "<unix micros>,<task id>"
+	schedKeyLastTimeout    = "last_timeout_id"    // legacy id watermark, read once on upgrade
 	schedKeyLastToolCall   = "last_toolcall_id"   // watermark: max activity id fired for tool call
 	schedKeyLastTaskCreate = "last_taskcreate_id" // watermark: max task id fired for task create
 )
+
+// timeoutCursor is the last consumed timeout in (completed_at, id) order.
+type timeoutCursor struct {
+	at time.Time
+	id int64
+}
 
 func newScheduler(s *Server) *Scheduler {
 	return &Scheduler{s: s, pg: s.m.pg, tick: 5 * time.Second}
@@ -79,16 +89,8 @@ func (sc *Scheduler) init() {
 		}
 		sc.saveFiredGoalSet(set)
 	}
-	if sc.mustState(schedKeyLastTimeout) == "" {
-		var maxID int64
-		if evs, err := sc.pg.TimedOutTasksSince(0); err == nil {
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
-			}
-		}
-		_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
+	if err := sc.ensureTimeoutCursor(); err != nil {
+		log.Printf("[scheduler] timeout cursor: %v", err)
 	}
 	if sc.mustState(schedKeyLastToolCall) == "" {
 		var maxID int64
@@ -224,7 +226,7 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 }
 
 // fireTaskTimeouts fires on_task_timeout triggers for tasks that newly reached
-// status='timeout' above the persisted watermark (task id → no double-fire).
+// status='timeout'. Deadlines, unlike task IDs, need not increase in order.
 func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
@@ -232,26 +234,148 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastTimeout), 10, 64)
-	events, err := sc.pg.TimedOutTasksSince(last)
-	if err != nil || len(events) == 0 {
-		return
-	}
-	// Advance the watermark even with no active trigger — see fireFindings.
-	maxID := last
-	for _, e := range events {
-		if e.NodeID > maxID {
-			maxID = e.NodeID
-		}
+	// Consume even when no trigger is enabled, without replaying old events.
+	for _, e := range sc.newTaskTimeouts() {
 		if len(want) == 0 {
 			continue
 		}
 		msgCtx := "\n\n【本次由任务超时触发】"
 		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("超时触发 · task#%d", e.TaskID), tr.TaskTimeoutMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("超时触发 · task#%d", e.ID), tr.TaskTimeoutMessage+msgCtx, e.ID, true, e.Description, e.Goal)
 		}
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
+}
+
+// newTaskTimeouts returns timeouts strictly after the persisted
+// (completed_at, id) cursor. The cursor is saved before dispatch (at-most-once).
+// The save is not a compare-and-set: two schedulers can both dispatch, the same
+// race as the other watermarks. A storage error leaves the cursor unchanged.
+func (sc *Scheduler) newTaskTimeouts() []db.TimeoutTask {
+	events, err := sc.pendingTaskTimeouts()
+	if err != nil {
+		log.Printf("[scheduler] timeout cursor: %v", err)
+		return nil
+	}
+	return events
+}
+
+func (sc *Scheduler) pendingTaskTimeouts() ([]db.TimeoutTask, error) {
+	if err := sc.ensureTimeoutCursor(); err != nil {
+		return nil, err
+	}
+	raw, err := sc.pg.GetSchedState(schedKeyTimeoutCursor)
+	if err != nil {
+		return nil, err
+	}
+	if raw == "" {
+		return nil, fmt.Errorf("timeout cursor missing")
+	}
+	cur, err := parseTimeoutCursor(raw)
+	if err != nil {
+		return nil, err
+	}
+	events, err := sc.pg.TasksTimedOutAfter(cur.at, cur.id)
+	if err != nil {
+		return nil, err
+	}
+	if len(events) == 0 {
+		return nil, nil
+	}
+	last := events[len(events)-1]
+	next := timeoutCursor{at: timeoutInstant(last.CompletedAt), id: last.ID}
+	// Upsert, not compare-and-set. See newTaskTimeouts.
+	if err := sc.pg.SetSchedState(schedKeyTimeoutCursor, formatTimeoutCursor(next)); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
+func (sc *Scheduler) ensureTimeoutCursor() error {
+	raw, err := sc.pg.GetSchedState(schedKeyTimeoutCursor)
+	if err != nil {
+		return err
+	}
+	if raw != "" {
+		return nil
+	}
+	cur, err := sc.initialTimeoutCursor()
+	if err != nil {
+		return err
+	}
+	inserted, err := sc.pg.InsertSchedState(schedKeyTimeoutCursor, formatTimeoutCursor(cur))
+	if err != nil {
+		return err
+	}
+	if !inserted {
+		sc.timeoutInit = nil
+	}
+	return nil
+}
+
+func (sc *Scheduler) initialTimeoutCursor() (timeoutCursor, error) {
+	if sc.timeoutInit != nil {
+		return *sc.timeoutInit, nil
+	}
+	cur, err := sc.resolveInitialTimeoutCursor()
+	if err != nil {
+		return timeoutCursor{}, err
+	}
+	sc.timeoutInit = &cur
+	return cur, nil
+}
+
+func (sc *Scheduler) resolveInitialTimeoutCursor() (timeoutCursor, error) {
+	legacy, err := sc.pg.GetSchedState(schedKeyLastTimeout)
+	if err != nil {
+		return timeoutCursor{}, err
+	}
+	if legacy != "" {
+		id, err := strconv.ParseInt(legacy, 10, 64)
+		if err != nil || id < 0 {
+			return timeoutCursor{}, fmt.Errorf("invalid legacy timeout watermark")
+		}
+		// 0 means the old scheduler had not consumed a timeout. The epoch keeps
+		// every later stamp pending; now() would mark those as historical.
+		if id == 0 {
+			return timeoutCursor{at: time.Unix(0, 0).UTC()}, nil
+		}
+		at, ok, err := sc.pg.TaskCompletedAt(id)
+		if err != nil {
+			return timeoutCursor{}, err
+		}
+		if ok {
+			return timeoutCursor{at: timeoutInstant(at), id: id}, nil
+		}
+	}
+	now, err := sc.pg.Now()
+	if err != nil {
+		return timeoutCursor{}, err
+	}
+	return timeoutCursor{at: timeoutInstant(now)}, nil
+}
+
+func timeoutInstant(at time.Time) time.Time {
+	return time.UnixMicro(at.UnixMicro()).UTC()
+}
+
+func formatTimeoutCursor(cur timeoutCursor) string {
+	return strconv.FormatInt(cur.at.UnixMicro(), 10) + "," + strconv.FormatInt(cur.id, 10)
+}
+
+func parseTimeoutCursor(raw string) (timeoutCursor, error) {
+	usText, idText, ok := strings.Cut(raw, ",")
+	if !ok || usText == "" || idText == "" || strings.Contains(idText, ",") {
+		return timeoutCursor{}, fmt.Errorf("invalid timeout cursor")
+	}
+	us, err := strconv.ParseInt(usText, 10, 64)
+	if err != nil {
+		return timeoutCursor{}, fmt.Errorf("invalid timeout cursor")
+	}
+	id, err := strconv.ParseInt(idText, 10, 64)
+	if err != nil || id < 0 {
+		return timeoutCursor{}, fmt.Errorf("invalid timeout cursor")
+	}
+	return timeoutCursor{at: time.UnixMicro(us).UTC(), id: id}, nil
 }
 
 // fireTaskCreates fires on_task_create triggers for tasks newly created above the
