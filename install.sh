@@ -43,9 +43,32 @@ install_docker(){
     chmod 600 .env
     info "沿用已存在的 .env"
   fi
-  info "拉取镜像并启动…"
-  docker compose pull || true
-  docker compose up -d
+  # Hold the updater's lock before preflight, through the image build, until
+  # this process exits (after the final up). An install that builds
+  # artex-ymh:local while an update is in --no-build would otherwise publish
+  # the other checkout's image.
+  source scripts/docker_update_lock.sh
+  acquire_update_lock
+  # Each invocation builds artex under its own tag. A compose build whose
+  # shell was killed can still finish, and must not retag the image that
+  # this invocation starts.
+  pin_artex_image
+  info "构建已启用的服务…"
+  # A local override may add a service that has build: and no image yet.
+  # Building only artex, then starting the project with --no-build, fails
+  # that service after PostgreSQL is already up. Build before preflight so
+  # a postgres build override is the image that gets checked and started.
+  docker compose build
+  pin_built_postgres_image
+  info "检查 PostgreSQL 数据目录与目标镜像的大版本…"
+  bash scripts/check_postgres_version.sh
+  info "拉取未构建的镜像…"
+  pull_unbuilt_images
+  info "启动 PostgreSQL 并等待健康检查…"
+  run_locked docker compose up -d --no-deps --no-build --pull never --wait --wait-timeout 120 postgres
+  info "启动服务…"
+  run_locked docker compose up -d --no-build --pull never
+  publish_deployed_artex
   ok "启动完成 → http://localhost:8787"
   info "查看日志：docker compose logs -f artex"
 }

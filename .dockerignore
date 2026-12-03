@@ -7,3 +7,11 @@ server/webui/dist
 data
 *.db
 transcripts
+# Upgrade backups (database dumps, .env copies, data archives) must never
+# reach the Docker build context; Dockerfile.source runs COPY . .
+backups
+# Live credentials and API keys. .env.example has no secrets.
+.env
+.env.*
+!.env.example
+config.json
