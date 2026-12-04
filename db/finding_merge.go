@@ -171,9 +171,13 @@ func NormalizeVulnClass(v string) string {
 	return key
 }
 
+func normalizeSeverity(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 // severityRank 把 severity 映射为可比大小;未知/空为 0(最低)。
 func severityRank(s string) int {
-	switch strings.ToLower(strings.TrimSpace(s)) {
+	switch normalizeSeverity(s) {
 	case SeverityCritical:
 		return 4
 	case SeverityHigh:
@@ -186,8 +190,9 @@ func severityRank(s string) int {
 	return 0
 }
 
-// MaxSeverity 返回两者中更高的 severity;平级或都未知时返回 a。
+// MaxSeverity 返回两者中更高的规范 severity;平级或都未知时返回 a。
 func MaxSeverity(a, b string) string {
+	a, b = normalizeSeverity(a), normalizeSeverity(b)
 	if severityRank(b) > severityRank(a) {
 		return b
 	}
