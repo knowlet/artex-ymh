@@ -62,6 +62,18 @@ MCP 表新增 `config_revision`、`health`、`health_started_at` 三個欄位，
 其餘功能沿用現有資料表，不新增服務、環境變數或套件。
 回復程式碼後，新增欄位可以保留；原有設定、任務、證據與複測紀錄不需轉換。
 
+### CI 發現的既有相依套件問題
+
+整合時的相依稽核發現，基準版本已鎖定的 `cross-spawn 7.0.6` 受到
+[GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) 與
+[GHSA-m6qr-m48x-3xhh](https://github.com/advisories/GHSA-m6qr-m48x-3xhh) 影響。
+本次只將鎖定檔中的這個間接相依套件更新至 `7.1.2`，符合現有相依版本範圍，未新增套件或略過稽核。
+`7.1.1` 另修補 [GHSA-w3gc-668g-rf8f](https://github.com/advisories/GHSA-w3gc-668g-rf8f)，`7.1.2` 也修正 `7.1.0` 引入的 Windows PATH 批次檔行為退化，故採用這個修補版本。
+上游修補涉及 Windows `cmd.exe` 的參數處理；換行參數現在會擲出 `TypeError`，批次檔的引號與命令擴充設定也有變更，詳見
+[7.1.0](https://github.com/moxystudio/node-cross-spawn/releases/tag/v7.1.0)、
+[7.1.1](https://github.com/moxystudio/node-cross-spawn/releases/tag/v7.1.1) 與
+[7.1.2](https://github.com/moxystudio/node-cross-spawn/releases/tag/v7.1.2) 版本說明。本次執行的前端驗證環境為 Linux。
+
 ## 來源與取捨
 
 | 參考來源（固定版本） | 本次採用方式 |
