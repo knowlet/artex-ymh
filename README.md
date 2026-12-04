@@ -158,6 +158,8 @@ PHP2Shell Scanner、OSV-Scanner、Trivy、ZAP、ffuf。
 ```
 
 **LLM**：界面「LLM 配置」页填写（推荐）；或 `export ANTHROPIC_API_KEY=sk-...` / `OPENAI_API_KEY`。
+
+**審批記錄智慧審查**：在「系統 → 攔截 → 模型配置 → 審批記錄審查模型」可選擇沿用裁判聊天模型，或使用 **System One decision model**（OpenCode Go／Console、自訂相容端點）。手動與背景審查共用設定，審批記錄保存分類、機率與信心分數，供人工判斷。完整設定步驟與資料範圍見[智慧審查與 System One](docs/APPROVAL-ADVISORY.md)。
 **常用参数**:`./start.sh -addr :8787 -proxy :8788`(`-addr` 前端+API,`-proxy` 流量录制代理，默认只绑回环）。
 **并发**：每任务 work agent 数在「系统设置」里配置（默认 3)。
 

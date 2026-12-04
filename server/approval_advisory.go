@@ -31,6 +31,8 @@ func (s *Server) registerApprovalAdvisoryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/intercept/pending/{id}/advisory/cancel", a.cancelAuto)
 	mux.HandleFunc("GET /api/intercept/advisory-auto", s.interceptGetAdvisoryAuto)
 	mux.HandleFunc("PUT /api/intercept/advisory-auto", s.interceptSetAdvisoryAuto)
+	mux.HandleFunc("GET /api/intercept/advisory-model", s.interceptGetAdvisoryModel)
+	mux.HandleFunc("PUT /api/intercept/advisory-model", s.interceptSetAdvisoryModel)
 }
 
 type advisoryPreparation struct {
@@ -40,6 +42,8 @@ type advisoryPreparation struct {
 	model          string
 	profileVersion string
 	streaming      bool
+	provider       string
+	systemOne      approvalreview.SystemOneConfig
 	timeout        time.Duration
 }
 
@@ -72,6 +76,11 @@ func advisoryRows(ctx context.Context, pg *db.DB, query string, args ...any) ([]
 
 func prepareApprovalAdvisory(ctx context.Context, pg *db.DB, src *db.ApprovalAdvisorySource) (advisoryPreparation, error) {
 	var out advisoryPreparation
+	modelConfig, err := pg.ReadAdvisoryModelConfig(ctx)
+	if err != nil {
+		return out, err
+	}
+	out.provider = modelConfig.Provider
 	settings := map[string]string{}
 	rows, err := pg.QueryContext(ctx, `SELECT key,CASE WHEN octet_length(value)<=16384 THEN value END FROM settings
 		WHERE key IN ('llm_judge_profile_id','llm_judge_prompt','llm_judge_timeout_seconds',
@@ -100,22 +109,27 @@ func prepareApprovalAdvisory(ctx context.Context, pg *db.DB, src *db.ApprovalAdv
 	if rowsErr != nil {
 		return out, rowsErr
 	}
-	if value := strings.TrimSpace(settings["llm_judge_profile_id"]); value != "" {
-		out.profileID, err = strconv.ParseInt(value, 10, 64)
-		if err != nil || out.profileID < 0 {
-			return out, errors.New("invalid judge selection")
+	if modelConfig.Provider == "system_one" {
+		out.model, out.profileVersion = modelConfig.Model, modelConfig.Version
+		out.systemOne = approvalreview.SystemOneConfig{Endpoint: modelConfig.Endpoint, Model: modelConfig.Model, APIKey: modelConfig.APIKey}
+	} else {
+		if value := strings.TrimSpace(settings["llm_judge_profile_id"]); value != "" {
+			out.profileID, err = strconv.ParseInt(value, 10, 64)
+			if err != nil || out.profileID < 0 {
+				return out, errors.New("invalid judge selection")
+			}
 		}
-	}
-	// Explicit invalid/deleted profiles do not fall back to a different model.
-	query := `SELECT id,model,streaming,updated_at::text FROM llm_profiles WHERE id=$1`
-	args := []any{out.profileID}
-	if out.profileID == 0 {
-		query = `SELECT id,model,streaming,updated_at::text FROM llm_profiles WHERE is_default ORDER BY id LIMIT 1`
-		args = nil
-	}
-	err = pg.QueryRowContext(ctx, query, args...).Scan(&out.profileID, &out.model, &out.streaming, &out.profileVersion)
-	if err != nil {
-		return out, err
+		// Explicit invalid/deleted profiles do not fall back to a different model.
+		query := `SELECT id,model,streaming,updated_at::text FROM llm_profiles WHERE id=$1`
+		args := []any{out.profileID}
+		if out.profileID == 0 {
+			query = `SELECT id,model,streaming,updated_at::text FROM llm_profiles WHERE is_default ORDER BY id LIMIT 1`
+			args = nil
+		}
+		err = pg.QueryRowContext(ctx, query, args...).Scan(&out.profileID, &out.model, &out.streaming, &out.profileVersion)
+		if err != nil {
+			return out, err
+		}
 	}
 	if len(out.model) > 1024 {
 		return out, db.ErrAdvisoryTooLarge
@@ -129,6 +143,9 @@ func prepareApprovalAdvisory(ctx context.Context, pg *db.DB, src *db.ApprovalAdv
 	}
 	out.timeout = time.Duration(max(1, min(timeout, 60))) * time.Second
 	policy := map[string]any{"matched_rule_id": src.RuleID, "settings": settings, "scope_is_declaration_not_authorization_proof": true, "recorded_context_available": false}
+	// Only the nonsecret revision identifies endpoint/key changes. Credentials and
+	// the destination URL never enter the untrusted state sent to a provider.
+	policy["advisory_model"] = map[string]string{"provider": modelConfig.Provider, "model": out.model, "version": modelConfig.Version}
 	rules, err := advisoryRows(ctx, pg, `SELECT CASE WHEN octet_length(row_to_json(r)::text)<=16384 THEN row_to_json(r) END
 		FROM (SELECT id,name,enabled,priority,match_target,match_type,pattern,action,message,
 		timeout_enabled,timeout_seconds,timeout_action,builtin FROM intercept_rules ORDER BY priority DESC,id LIMIT 201) r`)
@@ -174,7 +191,7 @@ func prepareApprovalAdvisory(ctx context.Context, pg *db.DB, src *db.ApprovalAdv
 		return out, err
 	}
 	in := approvalreview.Input{PendingID: src.ID, Tool: src.Tool, Arguments: src.Input, Reason: src.Reason,
-		Policy: policyRaw, ProfileID: out.profileID, ProfileVersion: out.profileVersion}
+		Policy: policyRaw, ProfileID: out.profileID, ProfileVersion: out.profileVersion, Provider: out.provider}
 	out.input, out.fingerprint, err = in.Encode()
 	return out, err
 }
@@ -234,6 +251,10 @@ func advisoryView(src *db.ApprovalAdvisorySource, current bool, auto *db.Advisor
 		return out
 	}
 	r := src.Advisory
+	provider := r.Provider
+	if provider == "" {
+		provider = "llm" // Records written before the dedicated model setting.
+	}
 	state, code := r.State, r.ErrorCode
 	if state == "running" && time.Now().After(r.LeaseUntil) {
 		state, code = "failed", "interrupted"
@@ -241,7 +262,7 @@ func advisoryView(src *db.ApprovalAdvisorySource, current bool, auto *db.Advisor
 	out["current"] = current && src.Status == "pending" && state == "succeeded"
 	out["assessment"] = map[string]any{"state": state, "trigger": r.Trigger, "fingerprint": r.Fingerprint, "profile_id": r.ProfileID,
 		"model": r.Model, "started_at": r.StartedAt, "finished_at": r.FinishedAt, "lease_until": r.LeaseUntil,
-		"error_code": code, "result": r.Result}
+		"error_code": code, "result": r.Result, "provider": provider, "decision": r.Decision}
 	if auto != nil {
 		out["auto_meta"] = map[string]any{"attempts": auto.Attempts, "next_retry_at": auto.NextRetryAt, "last_error": auto.LastError}
 	}

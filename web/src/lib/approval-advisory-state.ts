@@ -6,6 +6,18 @@ export interface AdvisoryResult {
   suggestions: string[];
 }
 
+export interface AdvisoryChoice {
+  choice: string;
+  probabilities: Record<string, number>;
+  confidence?: number;
+}
+
+export interface AdvisoryDecision {
+  model: string;
+  risk: AdvisoryChoice;
+  recommendation: AdvisoryChoice;
+}
+
 export interface AdvisoryResponse {
   pending_id: number;
   approval_status: string;
@@ -20,7 +32,9 @@ export interface AdvisoryResponse {
     trigger?: "manual" | "auto";
     fingerprint: string;
     profile_id: number;
+    provider?: "llm" | "system_one";
     model: string;
+    decision?: AdvisoryDecision | null;
     started_at: string;
     finished_at?: string | null;
     lease_until: string;

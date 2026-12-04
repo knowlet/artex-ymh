@@ -61,7 +61,7 @@ func (s *Server) runApprovalAdvisoryReview(parent context.Context, pendingID int
 	defer release()
 	attempt, claimed, err := s.m.pg.ClaimApprovalAdvisory(ctx, src.ID, db.ApprovalAdvisory{
 		Trigger: trigger, Fingerprint: prep.fingerprint, ActionFingerprint: src.Fingerprint(),
-		ProfileID: prep.profileID, Model: prep.model, ProfileVersion: prep.profileVersion,
+		ProfileID: prep.profileID, Model: prep.model, ProfileVersion: prep.profileVersion, Provider: prep.provider,
 	}, prep.timeout)
 	if err != nil {
 		return empty, err
@@ -85,33 +85,40 @@ func (s *Server) runApprovalAdvisoryReview(parent context.Context, pendingID int
 	}
 	errorCode := ""
 	var result *approvalreview.Result
-	prov, cfgEntry, available := s.providerForProfile(prep.profileID)
-	if !available {
-		errorCode = "provider_unavailable"
-	} else if cfgEntry.Model != prep.model || cfgEntry.Stream != prep.streaming {
+	var decision *approvalreview.DecisionMetadata
+	check, checkErr := prepareApprovalAdvisory(ctx, s.m.pg, src)
+	if checkErr != nil || check.fingerprint != prep.fingerprint {
 		errorCode = "policy_unavailable"
+	} else if meta, _ := s.m.pg.ReadAdvisoryAutoMeta(ctx, pendingID); meta != nil && meta.Cancelled {
+		errorCode = "cancelled"
 	} else {
-		check, checkErr := prepareApprovalAdvisory(ctx, s.m.pg, src)
-		if checkErr != nil || check.fingerprint != prep.fingerprint {
-			errorCode = "policy_unavailable"
-		} else if meta, _ := s.m.pg.ReadAdvisoryAutoMeta(ctx, pendingID); meta != nil && meta.Cancelled {
-			errorCode = "cancelled"
+		callCtx, callCancel := context.WithTimeout(ctx, prep.timeout)
+		var value approvalreview.Result
+		var callErr error
+		if prep.provider == "system_one" {
+			value, decision, callErr = approvalreview.RunSystemOne(callCtx, prep.systemOne, prep.input)
 		} else {
-			callCtx, callCancel := context.WithTimeout(ctx, prep.timeout)
-			value, callErr := runApprovalAdvisory(llmrec.WithWorker(callCtx, judgeWorkerLane), prov, prep.input, prep.streaming)
-			callCancel()
-			if callErr != nil {
-				switch {
-				case errors.Is(callErr, context.DeadlineExceeded):
-					errorCode = "timeout"
-				case errors.Is(callErr, context.Canceled):
-					errorCode = "cancelled"
-				default:
-					errorCode = "invalid_response"
-				}
+			prov, cfgEntry, available := s.providerForProfile(prep.profileID)
+			if !available {
+				errorCode = "provider_unavailable"
+			} else if cfgEntry.Model != prep.model || cfgEntry.Stream != prep.streaming {
+				errorCode = "policy_unavailable"
 			} else {
-				result = &value
+				value, callErr = runApprovalAdvisory(llmrec.WithWorker(callCtx, judgeWorkerLane), prov, prep.input, prep.streaming)
 			}
+		}
+		callCancel()
+		if callErr != nil {
+			switch {
+			case errors.Is(callErr, context.DeadlineExceeded):
+				errorCode = "timeout"
+			case errors.Is(callErr, context.Canceled):
+				errorCode = "cancelled"
+			default:
+				errorCode = "invalid_response"
+			}
+		} else if errorCode == "" {
+			result = &value
 		}
 	}
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -138,7 +145,7 @@ func (s *Server) runApprovalAdvisoryReview(parent context.Context, pendingID int
 			}
 		}
 	}
-	okFinish, err := s.m.pg.FinishApprovalAdvisory(finishCtx, src.ID, attempt.LeaseID, result, errorCode, stale)
+	okFinish, err := s.m.pg.FinishApprovalAdvisoryWithDecision(finishCtx, src.ID, attempt.LeaseID, result, decision, errorCode, stale)
 	if err != nil {
 		return empty, err
 	}

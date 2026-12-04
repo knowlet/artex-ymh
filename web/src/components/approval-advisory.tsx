@@ -5,7 +5,7 @@ import { Loader2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getApprovalAdvisory, requestApprovalAdvisory } from "@/lib/approval-advisory";
 import { cancelApprovalAdvisoryAuto } from "@/lib/approval-advisory-auto";
-import { type AdvisoryResponse, advisoryIsCurrent, advisoryIsRunning } from "@/lib/approval-advisory-state";
+import { type AdvisoryChoice, type AdvisoryResponse, advisoryIsCurrent, advisoryIsRunning } from "@/lib/approval-advisory-state";
 import { MOCK } from "@/lib/mock/enabled";
 
 const riskLabels = { low: "低", medium: "中", high: "高", critical: "極高", unknown: "無法判定" };
@@ -18,12 +18,38 @@ const errorLabels: Record<string, string> = {
   timeout: "模型逾時",
   cancelled: "審查已取消",
   interrupted: "審查中斷或服務重新啟動",
-  provider_unavailable: "裁判模型不可用",
+  provider_unavailable: "審查模型不可用",
   policy_unavailable: "無法確認最新政策或模型設定",
   invalid_response: "模型回應不完整或格式不符",
   review_failed: "審查失敗",
   snapshot_changed: "審批或政策已改變",
 };
+
+function ChoiceDecisionTable({ title, answer, labels }: { title: string; answer: AdvisoryChoice; labels: Record<string, string> }) {
+  const percent = (value: number) => Number.isFinite(value) && value >= 0 && value <= 1 ? `${(value * 100).toFixed(1)}%` : "未提供";
+  return (
+    <div className="min-w-0 space-y-2">
+      <table className="w-full text-left text-xs">
+        <caption className="pb-2 text-left font-medium">{title}</caption>
+        <thead>
+          <tr className="text-muted-foreground border-b">
+            <th scope="col" className="py-1 font-normal">選項</th>
+            <th scope="col" className="py-1 text-right font-normal">機率</th>
+          </tr>
+        </thead>
+        <tbody>
+          {Object.entries(labels).map(([choice, label]) => (
+            <tr key={choice} className={answer.choice === choice ? "font-medium" : "text-muted-foreground"}>
+              <th scope="row" className="py-1 pr-3 font-normal">{label}{answer.choice === choice ? "（模型選項）" : ""}</th>
+              <td className="py-1 text-right tabular-nums">{percent(answer.probabilities[choice])}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {answer.confidence !== undefined ? <p className="text-muted-foreground text-xs">模型信心分數：{percent(answer.confidence)}</p> : null}
+    </div>
+  );
+}
 
 function advisoryNeedsPoll(data: AdvisoryResponse | null, id: number, status: string, current: boolean): boolean {
   if (status !== "pending" || data?.pending_id !== id) return false;
@@ -122,7 +148,7 @@ export function ApprovalAdvisory({ id, status, readOnly = false }: { id: number;
         </div>
       </div>
       <p className="text-muted-foreground text-xs leading-6">
-        僅提供風險建議，不會核准、拒絕或執行工具，也不會延長原審批期限。背景審查（若已啟用）與手動審查皆會把命令、已選取背景與政策送至裁判模型，可能產生費用；內容可能含敏感資料。
+        僅提供風險建議，不會核准、拒絕或執行工具，也不會延長原審批期限。背景審查（若已啟用）與手動審查皆會把命令、已選取背景與政策送至設定的審查模型，可能產生費用；內容可能含敏感資料。
       </p>
       {data?.auto_enabled && !data.auto_cancelled ? (
         <p className="text-muted-foreground text-xs">背景自動審查已啟用：新待審批會自動排程，仍須人工核准／拒絕。</p>
@@ -144,6 +170,21 @@ export function ApprovalAdvisory({ id, status, readOnly = false }: { id: number;
           <div className="flex flex-col gap-3">
             {!current ? <p className="font-medium">歷史建議／快照已失效：不可視為目前操作的授權。</p> : null}
             <p>風險：{riskLabels[assessment.result.risk]} · {recommendationLabels[assessment.result.recommendation]}</p>
+            {assessment.decision ? (
+              <details className="rounded-lg border p-3">
+                <summary className="cursor-pointer text-sm">System One 分類分布</summary>
+                <div className="mt-3 space-y-3">
+                  <p className="text-muted-foreground text-xs break-all">本次回傳模型：{assessment.decision.model}</p>
+                  <div className="grid gap-4 lg:grid-cols-2">
+                    <ChoiceDecisionTable title="風險分類" answer={assessment.decision.risk} labels={riskLabels} />
+                    <ChoiceDecisionTable title="建議分類" answer={assessment.decision.recommendation} labels={recommendationLabels} />
+                  </div>
+                  <p className="text-muted-foreground text-xs leading-6">
+                    以上是模型回傳的分類；信心分數與選項機率不同。System One 不提供文字推理，這些數值不代表操作已驗證安全。
+                  </p>
+                </div>
+              </details>
+            ) : null}
             <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{assessment.result.summary}</p>
             <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">成功後影響：{assessment.result.consequences}</p>
             <div className="flex flex-col gap-2">
@@ -157,7 +198,7 @@ export function ApprovalAdvisory({ id, status, readOnly = false }: { id: number;
       </div>
       {assessment ? (
         <p className="text-muted-foreground text-xs">
-          裁判設定 #{assessment.profile_id} · {assessment.model}
+          {assessment.provider === "system_one" ? "System One" : `裁判設定 #${assessment.profile_id}`} · {assessment.model}
           {assessment.trigger === "auto" ? " · 背景自動" : ""}
           {" · "}{new Date(assessment.finished_at || assessment.started_at).toLocaleString("zh-TW")}
         </p>

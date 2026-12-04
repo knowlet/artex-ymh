@@ -60,6 +60,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Card, CardContent } from "@/components/ui/card";
+import { ApprovalAdvisoryModelCard } from "@/components/approval-advisory-model-card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { getAdvisoryAutoConfig, setAdvisoryAutoConfig, type AdvisoryAutoConfig } from "@/lib/approval-advisory-auto";
@@ -266,7 +267,7 @@ function AdvisoryAutoCard() {
           <div>
             <p className="text-sm font-semibold">背景智慧審查（僅建議）</p>
             <p className="text-xs text-muted-foreground mt-1">
-              新待審批自動排程至裁判模型產生風險建議；不會自動核准、不執行工具。沿用上方「裁判模型」profile 設定。
+              新待審批自動排程至「審批記錄審查模型」產生風險建議；不會自動核准、不執行工具。
             </p>
           </div>
           <Switch checked={cfg.enabled} disabled={loading} onCheckedChange={(v) => setCfg((c) => ({ ...c, enabled: v }))} />
@@ -992,6 +993,7 @@ export default function InterceptPage() {
         {/* ---- tab: 模型配置 ---- */}
         <TabsContent value="judge" className="mt-4">
           <JudgeCard />
+          <ApprovalAdvisoryModelCard />
           <AdvisoryAutoCard />
         </TabsContent>
       </Tabs>
