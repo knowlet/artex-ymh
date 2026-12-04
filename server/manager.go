@@ -240,15 +240,10 @@ type Manager struct {
 	mu          sync.RWMutex
 	tasks       map[string]*Task
 	active      string
-	trafficOn   bool // 流量捕获开关（默认关；settings.traffic_capture）
-	llmRecOn    bool // LLM 录制开关（默认关；settings.llm_record）
-	// 联网搜索开关与来源（默认关；settings.web_search_*）。brave-free 需要 braveKey；tavily 需要 tavilyKey。
-	// webSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关。
-	webSearchOn      bool
-	webSearchBackend string
-	braveKey         string
-	tavilyKey        string
-	webSearchProxy   string
+	trafficOn   bool       // 流量捕获开关（默认关；settings.traffic_capture）
+	llmRecOn    bool       // LLM 录制开关（默认关；settings.llm_record）
+	webSearchMu sync.Mutex // serialize persisted search-setting updates
+	webSearch   agent.WebSearchOpts
 	// globalProxy is the egress proxy all target traffic routes through
 	// (http/https/socks5, optional user:pass). Empty = direct. When traffic
 	// capture is on it becomes the MITM's upstream; when capture is off it is
@@ -508,22 +503,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	m.trafficOn = pg.GetBool(settingTrafficCapture, false)
 	// LLM 录制开关（默认关）。录制器每次调用时读取此标志。
 	m.llmRecOn = pg.GetBool(settingLLMRecord, false)
-	// Load persisted web-search config (default: off, ddgs).
-	m.webSearchOn = pg.GetBool(settingWebSearchOn, false)
-	if v, ok, _ := pg.GetSetting(settingWebSearchBackend); ok && v != "" {
-		m.webSearchBackend = v
-	} else {
-		m.webSearchBackend = defaultWebSearchBackend
-	}
-	if v, ok, _ := pg.GetSetting(settingBraveKey); ok {
-		m.braveKey = v
-	}
-	if v, ok, _ := pg.GetSetting(settingTavilyKey); ok {
-		m.tavilyKey = v
-	}
-	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
-		m.webSearchProxy = v
-	}
+	m.loadWebSearchSettings()
 	// Global egress proxy (default: direct). When capture is on, feed it to the
 	// MITM as its upstream so recorded traffic exits through it; when capture is
 	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
@@ -625,99 +605,6 @@ func (m *Manager) LLMPoolBindFallback() bool {
 // rebuild agents (applyLLM) afterwards.
 func (m *Manager) SetLLMPoolBindFallback(on bool) error {
 	return m.pg.SetBool(settingLLMPoolBindFallback, on)
-}
-
-// WebSearch returns the current web-search config: whether it is enabled, the
-// backend ("ddgs" | "brave-free" | "tavily"), the Brave API key, the Tavily API
-// key (each empty unless set), and the dedicated egress proxy (empty = direct).
-func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, proxy string) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	backend = m.webSearchBackend
-	if backend == "" {
-		backend = defaultWebSearchBackend
-	}
-	return m.webSearchOn, backend, m.braveKey, m.tavilyKey, m.webSearchProxy
-}
-
-// WebSearchOpts returns the config as the agent-package struct the server pushes
-// into each agent. Disabled when off, or when a keyed backend is selected without
-// its key (so a half-configured backend never silently drops the tool at session build).
-func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
-	on, backend, braveKey, tavilyKey, proxy := m.WebSearch()
-	if on && backend == "brave-free" && strings.TrimSpace(braveKey) == "" {
-		on = false
-	}
-	if on && backend == "tavily" && strings.TrimSpace(tavilyKey) == "" {
-		on = false
-	}
-	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
-	if backend == deepSeekWebSearchBackend {
-		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
-	}
-	return o
-}
-
-// deepSeekSearchCreds resolves the credentials the "deepseek" search backend
-// borrows from the active LLM profile (it has no key of its own). Whether that
-// profile can actually drive server-side search — DeepSeek exposes it only on
-// the Anthropic-format endpoint — is deliberately NOT validated here: the UI
-// states the requirement and the user decides. A profile that can't serve it
-// simply fails at search time (or at the settings page's 测试 button), which is
-// the same feedback every other backend gives for a bad key.
-func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
-	p, err := m.pg.ActiveProfile()
-	if err != nil || p == nil {
-		return "", "", ""
-	}
-	return p.BaseURL, p.APIKey, p.Model
-}
-
-// SetWebSearch persists and applies the web-search settings. braveKey, tavilyKey, and
-// proxy are each left untouched when nil (so toggling the switch doesn't wipe a saved
-// key/proxy; pass a pointer to "" to clear). Callers must rebuild agents (applyLLM)
-// afterwards so the settings take effect.
-func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, proxy *string) error {
-	backend = strings.TrimSpace(backend)
-	if backend == "" {
-		backend = defaultWebSearchBackend
-	}
-	if err := m.pg.SetBool(settingWebSearchOn, on); err != nil {
-		return err
-	}
-	if err := m.pg.SetSetting(settingWebSearchBackend, backend); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	m.webSearchOn = on
-	m.webSearchBackend = backend
-	m.mu.Unlock()
-	if braveKey != nil {
-		if err := m.pg.SetSetting(settingBraveKey, *braveKey); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		m.braveKey = *braveKey
-		m.mu.Unlock()
-	}
-	if tavilyKey != nil {
-		if err := m.pg.SetSetting(settingTavilyKey, *tavilyKey); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		m.tavilyKey = *tavilyKey
-		m.mu.Unlock()
-	}
-	if proxy != nil {
-		p := strings.TrimSpace(*proxy)
-		if err := m.pg.SetSetting(settingWebSearchProxy, p); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		m.webSearchProxy = p
-		m.mu.Unlock()
-	}
-	return nil
 }
 
 // browserMCPName is the seeded Playwright MCP whose proxy args + CA env are kept

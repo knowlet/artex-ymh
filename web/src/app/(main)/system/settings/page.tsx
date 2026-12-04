@@ -14,6 +14,13 @@ import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
+import {
+  getWebSearchProvider,
+  WEB_SEARCH_PROVIDERS,
+  type WebSearchKeyField,
+  webSearchKeyPatch,
+  webSearchProbePatch,
+} from "@/lib/web-search";
 
 import { UpdateCard } from "./_components/update-card";
 
@@ -22,11 +29,8 @@ export default function SystemSettingsPage() {
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
   const [backend, setBackend] = React.useState("ddgs");
-  const [braveKeySet, setBraveKeySet] = React.useState(false);
-  const [braveKeyInput, setBraveKeyInput] = React.useState("");
-  const [tavilyKeySet, setTavilyKeySet] = React.useState(false);
-  const [tavilyKeyInput, setTavilyKeyInput] = React.useState("");
-  const [savingTavilyKey, setSavingTavilyKey] = React.useState(false);
+  const [searchKeysSet, setSearchKeysSet] = React.useState<Partial<Record<WebSearchKeyField, boolean>>>({});
+  const [searchKeyInputs, setSearchKeyInputs] = React.useState<Partial<Record<WebSearchKeyField, string>>>({});
   const [proxyInput, setProxyInput] = React.useState("");
   const [savingProxy, setSavingProxy] = React.useState(false);
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
@@ -49,8 +53,11 @@ export default function SystemSettingsPage() {
     setAgentTrafficBinding(!!s.agent_traffic_binding);
     setWebSearch(!!s.web_search_enabled);
     setBackend(s.web_search_backend || "ddgs");
-    setBraveKeySet(!!s.brave_key_set);
-    setTavilyKeySet(!!s.tavily_key_set);
+    const keysSet: Partial<Record<WebSearchKeyField, boolean>> = {};
+    for (const provider of WEB_SEARCH_PROVIDERS) {
+      if (provider.keyField && provider.keyStatusField) keysSet[provider.keyField] = !!s[provider.keyStatusField];
+    }
+    setSearchKeysSet(keysSet);
     setProxyInput(s.web_search_proxy ?? "");
     setGlobalProxyInput(s.global_proxy ?? "");
     setPyInterp(s.python_interpreter ?? "");
@@ -165,30 +172,20 @@ export default function SystemSettingsPage() {
       .finally(() => setSaving(false));
   };
 
-  const saveBraveKey = () => {
+  const saveSearchKey = (clear = false) => {
+    const provider = getWebSearchProvider(backend);
+    const field = provider?.keyField;
+    if (!provider || !field) return;
     setSavingKey(true);
     api
-      .setSettings({ brave_search_api_key: braveKeyInput })
+      .setSettings(webSearchKeyPatch(backend, clear ? "" : (searchKeyInputs[field] ?? "")))
       .then((s) => {
         apply(s);
-        setBraveKeyInput("");
-        toast.success("已保存 Brave API Key");
+        setSearchKeyInputs((drafts) => ({ ...drafts, [field]: "" }));
+        toast.success(`${clear ? "已清除" : "已保存"} ${provider.keyLabel}`);
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingKey(false));
-  };
-
-  const saveTavilyKey = () => {
-    setSavingTavilyKey(true);
-    api
-      .setSettings({ tavily_search_api_key: tavilyKeyInput })
-      .then((s) => {
-        apply(s);
-        setTavilyKeyInput("");
-        toast.success("已保存 Tavily API Key");
-      })
-      .catch((e) => toast.error("保存失败：" + (e as Error).message))
-      .finally(() => setSavingTavilyKey(false));
   };
 
   const saveProxy = () => {
@@ -220,12 +217,7 @@ export default function SystemSettingsPage() {
   const runTest = () => {
     setTesting(true);
     api
-      .testWebSearch({
-        web_search_backend: backend,
-        web_search_proxy: proxyInput.trim(),
-        brave_search_api_key: braveKeyInput,
-        tavily_search_api_key: tavilyKeyInput,
-      })
+      .testWebSearch(webSearchProbePatch(backend, proxyInput, searchKeyInputs))
       .then((r) => {
         if (r.ok) toast.success(`搜索测试成功 · ${r.backend} 返回 ${r.count} 条结果`);
         else toast.error("搜索测试失败：" + (r.error || "未知错误"));
@@ -234,8 +226,11 @@ export default function SystemSettingsPage() {
       .finally(() => setTesting(false));
   };
 
-  // brave-free selected but no key stored and none being entered → tool stays off.
-  const braveNeedsKey = webSearch && backend === "brave-free" && !braveKeySet;
+  const searchProvider = getWebSearchProvider(backend);
+  const searchKeyField = searchProvider?.keyField;
+  const searchKeySet = searchKeyField ? !!searchKeysSet[searchKeyField] : false;
+  const searchKeyInput = searchKeyField ? (searchKeyInputs[searchKeyField] ?? "") : "";
+  const searchBusy = !loaded || saving || savingKey || savingProxy || testing;
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -244,7 +239,7 @@ export default function SystemSettingsPage() {
         <p className="text-muted-foreground text-sm">全局运行时开关</p>
       </div>
 
-      {/* 多列而非 grid：网络搜索卡片比其余高数倍，且高度随所选后端变化（brave/tavily
+      {/* 多列而非 grid：网络搜索卡片比其余高数倍，且高度随所选后端变化（各服务商
           的 key 输入是条件渲染）。grid 会按最高的一张撑满整行、在旁边留下大片空白，
           多列则自动按内容高度平衡填充。卡片间距靠 mb 而非 gap——多列布局下
           column-gap 只管列间距，行间距要由子元素自己给。 */}
@@ -398,9 +393,9 @@ export default function SystemSettingsPage() {
               <b>web_search</b>（仅返回标题/链接/摘要，不抓取正文；抓取由 WebFetch 负责）。网络搜索<b>不走</b>
               记录代理，独立于流量捕获。
               <br />
-              来源可选 <b>DuckDuckGo（ddgs）</b>（无需 Key）、<b>Brave（免费版）</b>（需填写 Brave API Key）、{" "}
-              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各
-              Agent 的网络搜索开关不可用。
+              来源可选 <b>DuckDuckGo</b>（无需 Key）、<b>Brave / Tavily / Anspire / Bocha / Exa / Firecrawl</b>
+              （需填写对应的 API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各 Agent
+              的网络搜索开关不可用。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -411,7 +406,7 @@ export default function SystemSettingsPage() {
               <Switch
                 id="web-search"
                 checked={webSearch}
-                disabled={!loaded || saving}
+                disabled={searchBusy}
                 onCheckedChange={(v) => {
                   setWebSearch(v); // optimistic
                   saveWebSearch({ web_search_enabled: v });
@@ -420,24 +415,27 @@ export default function SystemSettingsPage() {
             </div>
 
             {webSearch && (
-              <div className="flex items-center justify-between gap-4">
-                <Label className="text-sm font-normal text-muted-foreground">搜索来源</Label>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                <Label htmlFor="web-search-backend" className="text-sm font-normal text-muted-foreground">
+                  搜索来源
+                </Label>
                 <Select
                   value={backend}
-                  disabled={!loaded || saving}
+                  disabled={searchBusy}
                   onValueChange={(v) => {
                     setBackend(v); // optimistic
                     saveWebSearch({ web_search_backend: v });
                   }}
                 >
-                  <SelectTrigger className="w-48 shrink-0">
+                  <SelectTrigger id="web-search-backend" className="w-full min-w-0 sm:w-56 sm:shrink-0">
                     <SelectValue placeholder="选择来源" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="ddgs">DuckDuckGo（ddgs · 免费无 Key）</SelectItem>
-                    <SelectItem value="brave-free">Brave（免费版 · 需 Key）</SelectItem>
-                    <SelectItem value="tavily">Tavily（需 Key）</SelectItem>
-                    <SelectItem value="deepseek">DeepSeek（官方）</SelectItem>
+                    {WEB_SEARCH_PROVIDERS.map((provider) => (
+                      <SelectItem key={provider.id} value={provider.id}>
+                        {provider.label}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
@@ -453,7 +451,7 @@ export default function SystemSettingsPage() {
                 </p>
                 <p className="text-muted-foreground text-xs leading-relaxed">
                   与其它来源不同，搜索由 <b>DeepSeek 服务端执行</b>：每次搜索会额外消耗一次模型调用（产生 Token
-                  费用），搜索请求<b>不经过上面的出口代理</b>，也<b>不计入流量留痕</b>；返回结果<b>只有标题和链接</b>
+                  费用），搜索请求<b>不经过搜索出口代理</b>，也<b>不计入流量留痕</b>；返回结果<b>只有标题和链接</b>
                   （无摘要），需要正文时由 WebFetch 抓取。
                 </p>
                 <p className="text-muted-foreground text-xs leading-relaxed">
@@ -462,71 +460,54 @@ export default function SystemSettingsPage() {
               </div>
             )}
 
-            {webSearch && backend === "brave-free" && (
+            {webSearch && searchProvider && searchKeyField && (
               <div className="flex flex-col gap-2">
-                <Label htmlFor="brave-key" className="text-sm font-normal text-muted-foreground">
-                  Brave Search API Key
-                  {braveKeySet && <span className="ml-2 text-xs text-emerald-500">已配置</span>}
+                <Label htmlFor="web-search-key" className="text-sm font-normal text-muted-foreground">
+                  {searchProvider.keyLabel}
+                  {searchKeySet && <span className="ml-2 text-xs text-emerald-500">已配置</span>}
                 </Label>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Input
-                    id="brave-key"
+                    id="web-search-key"
+                    className="min-w-0 flex-1 basis-40"
                     type="password"
                     autoComplete="off"
-                    placeholder={braveKeySet ? "已配置（留空则不变）" : "输入 Brave API Key"}
-                    value={braveKeyInput}
-                    disabled={!loaded || savingKey}
-                    onChange={(e) => setBraveKeyInput(e.target.value)}
+                    placeholder={searchKeySet ? "已配置（留空则不变）" : `输入 ${searchProvider.keyLabel}`}
+                    value={searchKeyInput}
+                    disabled={searchBusy}
+                    onChange={(e) => setSearchKeyInputs((drafts) => ({ ...drafts, [searchKeyField]: e.target.value }))}
                   />
                   <Button
                     type="button"
-                    onClick={saveBraveKey}
-                    disabled={!loaded || savingKey || braveKeyInput.trim() === ""}
+                    onClick={() => saveSearchKey()}
+                    disabled={searchBusy || searchKeyInput.trim() === ""}
                   >
                     保存
                   </Button>
+                  {searchKeySet && (
+                    <Button type="button" variant="outline" onClick={() => saveSearchKey(true)} disabled={searchBusy}>
+                      清除 Key
+                    </Button>
+                  )}
                 </div>
-                {braveNeedsKey && (
+                {!searchKeySet && (
                   <p className="text-xs text-amber-500">
-                    已选择 Brave 但尚未配置 Key —— 在保存 Key 之前，搜索工具不会启用。
+                    已选择 {searchProvider.name} 但尚未配置 Key。保存后才会启用搜索工具；也可以先测试输入的 Key。
                   </p>
                 )}
-                <p className="text-muted-foreground text-xs">
-                  免费版额度约 2,000 次/月。前往 https://brave.com/search/api/ 获取 Key。
-                </p>
-              </div>
-            )}
-
-            {webSearch && backend === "tavily" && (
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="tavily-key" className="text-sm font-normal text-muted-foreground">
-                  Tavily Search API Key
-                  {tavilyKeySet && <span className="ml-2 text-xs text-emerald-500">已配置</span>}
-                </Label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="tavily-key"
-                    type="password"
-                    autoComplete="off"
-                    placeholder={tavilyKeySet ? "已配置（留空则不变）" : "输入 Tavily API Key（tvly-…）"}
-                    value={tavilyKeyInput}
-                    disabled={!loaded || savingTavilyKey}
-                    onChange={(e) => setTavilyKeyInput(e.target.value)}
-                  />
-                  <Button
-                    type="button"
-                    onClick={saveTavilyKey}
-                    disabled={!loaded || savingTavilyKey || tavilyKeyInput.trim() === ""}
-                  >
-                    保存
-                  </Button>
-                </div>
-                {webSearch && backend === "tavily" && !tavilyKeySet && (
-                  <p className="text-xs text-amber-500">
-                    已选择 Tavily 但尚未配置 Key —— 在保存 Key 之前，搜索工具不会启用。
+                {searchProvider.note && <p className="text-muted-foreground text-xs">{searchProvider.note}</p>}
+                {searchProvider.docsURL && (
+                  <p className="text-muted-foreground text-xs">
+                    <a
+                      href={searchProvider.docsURL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline underline-offset-2"
+                    >
+                      {searchProvider.name} 官方文档与 API Key 说明
+                    </a>
                   </p>
                 )}
-                <p className="text-muted-foreground text-xs">前往 https://tavily.com 注册并获取 API Key。</p>
               </div>
             )}
 
@@ -541,10 +522,10 @@ export default function SystemSettingsPage() {
                     autoComplete="off"
                     placeholder="http://host:port 或 socks5://host:port（留空=直连）"
                     value={proxyInput}
-                    disabled={!loaded || savingProxy}
+                    disabled={searchBusy}
                     onChange={(e) => setProxyInput(e.target.value)}
                   />
-                  <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
+                  <Button type="button" onClick={saveProxy} disabled={searchBusy}>
                     保存
                   </Button>
                 </div>
@@ -557,15 +538,9 @@ export default function SystemSettingsPage() {
             {webSearch && (
               <div className="flex items-center justify-between gap-4 border-t pt-4">
                 <p className="text-muted-foreground text-xs">
-                  用当前配置（来源 + 代理 + Key）实际搜索一次「test」，验证是否可用。
+                  用当前来源、代理和输入的 Key 实际搜索一次「test」（可能消耗服务商额度）。Key 留空则使用已保存的值。
                 </p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={runTest}
-                  disabled={!loaded || testing}
-                  className="shrink-0"
-                >
+                <Button type="button" variant="outline" onClick={runTest} disabled={searchBusy} className="shrink-0">
                   {testing ? "测试中…" : "测试搜索"}
                 </Button>
               </div>

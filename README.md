@@ -235,6 +235,7 @@ ARTEX 是一套 **LLM 多 agent 驱动的自主渗透系统**:Go 单体后端（
 
 | 文档 | 内容 |
 | --- | --- |
+| [網路搜尋設定](docs/WEB-SEARCH.md) | Anspire、Bocha Web／AI Search、Exa、Firecrawl，以及既有搜尋服務的 Key、代理、測試與代理開關設定 |
 | [HARDENING.md](HARDENING.md) | Cloudflare Proxy / Full (strict)、Nginx strict SNI、来源边界、部署与验证 |
 | `README-FORK.md` | 二开完整说明（与上游关系、新增能力清单、验证情况） |
 | `HONEYPOT-DETECTION-DESIGN.md` | 蜜罐识别模块调研与设计（含反 AI 代理蜜罐） |

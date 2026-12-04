@@ -28,6 +28,7 @@ import type {
   TaskScopeRow,
   TaskTemplate,
 } from "../types";
+import { getWebSearchProvider, WEB_SEARCH_PROVIDERS } from "../web-search";
 import * as D from "./data";
 
 const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
@@ -43,6 +44,7 @@ const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
 const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
+const mockSettings = structuredClone(D.settings);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
 
@@ -1904,9 +1906,36 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
   if (path === "/traffic") return D.traffic;
   if (path === "/traffic/exchange") return D.trafficDetail;
-  if (path === "/settings" && m === "GET") return D.settings;
-  if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
-  if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
+  if (path === "/settings" && m === "GET") return { ...mockSettings };
+  if (path === "/settings" && m === "PUT") {
+    const patch = { ...b };
+    for (const provider of WEB_SEARCH_PROVIDERS) {
+      const { keyField, keyStatusField } = provider;
+      if (!keyField || !keyStatusField) continue;
+      if (typeof b[keyField] === "string") mockSettings[keyStatusField] = !!b[keyField].trim();
+      delete patch[keyField]; // Credentials are write-only, including in the demo.
+      delete patch[keyStatusField];
+    }
+    Object.assign(mockSettings, patch);
+    return { ...mockSettings };
+  }
+  if (path === "/settings/web-search/test") {
+    const backend =
+      typeof b.web_search_backend === "string" && b.web_search_backend.trim()
+        ? b.web_search_backend.trim()
+        : mockSettings.web_search_backend;
+    const provider = getWebSearchProvider(backend);
+    if (!provider) return { ok: false, backend, error: "不支持的搜索来源" };
+    const suppliedKey = provider.keyField ? b[provider.keyField] : undefined;
+    if (
+      provider.keyStatusField &&
+      !mockSettings[provider.keyStatusField] &&
+      !(typeof suppliedKey === "string" && suppliedKey.trim())
+    ) {
+      return { ok: false, backend, error: `${provider.name} 尚未配置 API Key（演示）` };
+    }
+    return { ok: true, count: 5, backend };
+  }
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat")
     return { reply: "（demo）我已把该建议注入为一条高优意图，work agent 会尽快执行。", mode: "hint" };
