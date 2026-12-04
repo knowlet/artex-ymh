@@ -28,7 +28,7 @@ func TestTaskReportGoalStatesPreserveUnknownRecords(t *testing.T) {
 	}
 	md := Markdown(Input{Goals: goals})
 	for _, want := range []string{
-		"目标总数：**7**；记录为已达成：**1**；未达成：**1**；状态未知：**5**",
+		"目标总数：**7**；记录为已达成：**1**；未达成：**1**；已放弃：**0**；状态未知：**5**",
 		"本报告不代表任务全部完成", "验收标准：人工验收",
 		"目标 #3", "目标 #4", "目标 #5", "未识别状态",
 		"目标内容无效或缺失", "不重新验证证明材料",
@@ -39,6 +39,32 @@ func TestTaskReportGoalStatesPreserveUnknownRecords(t *testing.T) {
 	}
 	if got := strings.Count(md, "[状态未知]"); got != 5 {
 		t.Errorf("unknown rows = %d, want 5", got)
+	}
+}
+
+func TestTaskReportAbandonedGoalsRemainDistinct(t *testing.T) {
+	goals := GoalStatuses([]*db.Node{
+		goalNode(1, "met", `{"text":"已完成的目标"}`),
+		goalNode(2, "open", `{"text":"尚待完成的目标"}`),
+		goalNode(3, "abandoned", `{"text":"主动放弃的目标","criteria":"保留原验收标准"}`),
+		goalNode(4, "abandoned", `{"text":42}`),
+		goalNode(5, "future_state", `{"text":"未知状态的目标"}`),
+	})
+	md := Markdown(Input{Goals: goals})
+	for _, want := range []string{
+		"目标总数：**5**；记录为已达成：**1**；未达成：**1**；已放弃：**1**；状态未知：**2**",
+		"[已放弃] 主动放弃的目标", "验收标准：保留原验收标准",
+		"本报告不代表任务全部完成",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("missing %q:\n%s", want, md)
+		}
+	}
+	if strings.Count(md, "[已放弃]") != 1 || strings.Count(md, "[状态未知]") != 2 {
+		t.Fatal("abandoned goals and malformed/unknown records were conflated")
+	}
+	if goals[2].State != "abandoned" || goals[0].State != "met" {
+		t.Fatal("report rendering changed saved goal states")
 	}
 }
 

@@ -45,3 +45,41 @@ test("MCP observations and tool cache follow checks and configuration edits", as
   await testInfo.attach("mcp-health-config-reset-synthetic", { body: await page.screenshot({ fullPage: true }), contentType: "image/png" });
   expect(errors).toEqual([]);
 });
+
+test("MCP tools ignore delayed saves from a previous editor", async ({ page, baseURL }) => {
+  await page.clock.install({ time: new Date("2026-12-05T00:00:00Z") });
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", (route) => {
+    const url = route.request().url();
+    return url.startsWith(`${origin}/`) || url.startsWith("data:") ? route.continue() : route.abort();
+  });
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto("/system/mcp");
+  await page.addStyleTag({ content: "*, *::before, *::after { animation: none !important; transition: none !important; }" });
+  const card = (name: string) => page.locator('[data-slot="card"]').filter({ has: page.getByText(name, { exact: true }) });
+  await card("shodan").getByText("shodan", { exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("tab", { name: /工具列表/ }).click();
+  await expect(dialog.getByText("host_info", { exact: true })).toBeVisible();
+  await dialog.getByRole("tab", { name: "配置", exact: true }).click();
+
+  // The mock API waits 120ms per request. Hold the save, switch editors, then
+  // release it so its obsolete follow-up read would finish after the new read.
+  await page.clock.pauseAt(new Date("2026-12-05T01:00:00Z"));
+  await dialog.getByRole("button", { name: "保存", exact: true }).click();
+  await page.keyboard.press("Escape");
+  await page.clock.runFor(1);
+  await expect(dialog).toBeHidden();
+  await card("playwright").getByText("playwright", { exact: true }).click();
+  await dialog.getByRole("tab", { name: /工具列表/ }).click();
+  await page.clock.runFor(120);
+  await expect(dialog.getByText("browser_snapshot", { exact: true })).toBeVisible();
+
+  await page.clock.runFor(360);
+  await expect(dialog.getByRole("heading", { name: "playwright", exact: true })).toBeVisible();
+  await expect(dialog.getByText("browser_snapshot", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("host_info", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByText("加载中…", { exact: true })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});

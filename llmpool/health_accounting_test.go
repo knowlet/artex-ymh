@@ -61,6 +61,54 @@ func TestStreamFaultOpensBreakerWithoutReplayingPartialOutput(t *testing.T) {
 	}
 }
 
+func TestStreamFaultRemainsRecordedWhenConsumerContinues(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		err   error
+		fails int
+	}{
+		{"hard_failure", errors.New("provider: status 401: invalid key"), 0},
+		{"transient_failure", errors.New("provider: status 503: unavailable"), softTripAfter - 1},
+		{"call_deadline", context.DeadlineExceeded, softTripAfter - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &fakeProv{
+				events: [][]llm.StreamEvent{{{Type: llm.SETextDelta, Text: "partial"}}},
+				errs:   []error{tc.err},
+			}
+			backup := okProv("backup", "next request")
+			health := NewRegistry(nil, nil)
+			health.Restore(1, State{Fails: tc.fails})
+			pool := New([]*Member{member(1, "primary", 10, primary), member(2, "backup", 5, backup)}, health)
+			text, failures := "", 0
+			for ev, err := range pool.Stream(context.Background(), llm.CompletionRequest{}) {
+				if err != nil {
+					if !errors.Is(err, tc.err) {
+						t.Fatalf("error = %v, want original %v", err, tc.err)
+					}
+					failures++
+					// Keep consuming instead of breaking on error: the pool itself
+					// must terminate the failed stream without marking it healthy.
+					continue
+				}
+				if ev.Type == llm.SETextDelta {
+					text += ev.Text
+				}
+			}
+			if text != "partial" || failures != 1 || backup.calls != 0 {
+				t.Fatalf("terminal stream delivery: text=%q errors=%d backup calls=%d", text, failures, backup.calls)
+			}
+			if st := health.Get(1); st.Trips != 1 || !st.Open() {
+				t.Fatalf("continuing consumer erased the provider fault: %+v", st)
+			}
+			text, err := drain(pool.Stream(context.Background(), llm.CompletionRequest{}))
+			if err != nil || text != "next request" || primary.calls != 1 || backup.calls != 1 {
+				t.Fatalf("next request did not avoid failed provider: text=%q err=%v calls=%d/%d", text, err, primary.calls, backup.calls)
+			}
+		})
+	}
+}
+
 func TestCallerAndRequestFailuresPreserveProviderHealth(t *testing.T) {
 	cases := []struct {
 		name    string

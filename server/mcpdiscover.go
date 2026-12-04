@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"os/exec"
@@ -123,11 +124,12 @@ var errMCPCheckSuperseded = errors.New("MCP 配置或检查结果已更新，请
 // substring redaction cannot safely enumerate every encoding of those secrets.
 func mcpCheckError(phase string, cause error) error {
 	var executable *exec.Error
+	var pathError *fs.PathError
 	var network net.Error
 	switch {
 	case errors.Is(cause, context.DeadlineExceeded), errors.As(cause, &network) && network.Timeout():
 		return fmt.Errorf("MCP %s超时，请检查服务状态与网络", phase)
-	case errors.As(cause, &executable):
+	case errors.As(cause, &executable), errors.As(cause, &pathError):
 		return errors.New("MCP 本地命令无法启动，请检查命令路径、安装状态与执行权限")
 	default:
 		return fmt.Errorf("MCP %s失败，请检查服务地址、认证与传输配置", phase)

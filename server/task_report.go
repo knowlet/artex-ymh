@@ -12,7 +12,7 @@ import (
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
-		writeErr(w, http.StatusNotFound, "no active task")
+		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
 	findings, goals, err := t.Store.TaskReportNodes(r.Context())

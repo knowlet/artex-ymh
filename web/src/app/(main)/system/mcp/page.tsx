@@ -57,6 +57,9 @@ export default function MCPPage() {
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
+  // A new object also distinguishes closing and reopening the same server.
+  const editorSession = React.useRef<{ id: number | null } | null>(null);
+  const toolsRequest = React.useRef(0);
 
   const load = React.useCallback(() => {
     api.agents().then(setAgents).catch(() => {});
@@ -101,15 +104,35 @@ export default function MCPPage() {
       .join("\n");
   }
 
+  function beginEditor(id: number | null) {
+    const session = { id };
+    editorSession.current = session;
+    toolsRequest.current++;
+    setSaving(false);
+    setTools([]);
+    setToolsLoading(false);
+    setRefreshing(false);
+    return session;
+  }
+
+  function handleOpenChange(nextOpen: boolean) {
+    if (!nextOpen) {
+      editorSession.current = null;
+      toolsRequest.current++;
+    }
+    setOpen(nextOpen);
+  }
+
   function openAdd() {
+    beginEditor(null);
     setEditing(null);
     setForm(emptyForm);
-    setTools([]);
     setTab("config");
     setOpen(true);
   }
 
   function openEdit(s: MCPServer) {
+    const session = beginEditor(s.id);
     setEditing(s);
     setForm({
       name: s.name,
@@ -122,21 +145,40 @@ export default function MCPPage() {
     });
     setTab("config");
     setOpen(true);
-    loadTools(s.id);
+    loadTools(s.id, session);
   }
 
-  async function loadTools(id: number) {
-    setToolsLoading(true);
+  async function loadTools(id: number, session = editorSession.current, refresh = false) {
+    // A save may finish after the user has switched editors. Reject it before
+    // starting a read, so it cannot invalidate the new editor's active request.
+    if (!session || session.id !== id || editorSession.current !== session) return;
+    const request = ++toolsRequest.current;
+    const isCurrent = () => editorSession.current === session && toolsRequest.current === request;
+    setToolsLoading(!refresh);
+    setRefreshing(refresh);
     try {
-      setTools(await api.mcpTools(id));
-    } catch {
-      setTools([]);
+      const result = await (refresh ? api.refreshMcpServer(id) : api.mcpTools(id));
+      if (isCurrent()) {
+        setTools(result);
+        if (refresh) toast.success(`发现 ${result.length} 个工具`);
+      }
+    } catch (e) {
+      if (isCurrent()) {
+        if (refresh) toast.error("刷新失败：" + (e as Error).message);
+        else setTools([]);
+      }
     } finally {
-      setToolsLoading(false);
+      if (isCurrent()) {
+        setToolsLoading(false);
+        setRefreshing(false);
+      }
+      if (refresh) load(); // Failed checks also change the persisted observation.
     }
   }
 
   async function saveForm() {
+    const session = editorSession.current;
+    if (!session) return;
     if (!form.name.trim()) {
       toast.error("请填写名称");
       return;
@@ -174,37 +216,29 @@ export default function MCPPage() {
         enabled: editing ? editing.enabled : true,
         ...base,
       });
-      if (editing) await loadTools(editing.id);
-      toast.success(editing ? "已保存" : "已添加 MCP 服务器");
-      if (!editing) setOpen(false);
+      if (editing) await loadTools(editing.id, session);
+      if (editorSession.current === session) {
+        toast.success(editing ? "已保存" : "已添加 MCP 服务器");
+        if (!editing) handleOpenChange(false);
+      }
       load();
     } catch (e) {
-      toast.error("保存失败：" + (e as Error).message);
+      if (editorSession.current === session) toast.error("保存失败：" + (e as Error).message);
     } finally {
-      setSaving(false);
+      if (editorSession.current === session) setSaving(false);
     }
   }
 
   async function refreshTools() {
     if (!editing) return;
-    setRefreshing(true);
-    try {
-      const t = await api.refreshMcpServer(editing.id);
-      setTools(t);
-      toast.success(`发现 ${t.length} 个工具`);
-    } catch (e) {
-      toast.error("刷新失败：" + (e as Error).message);
-    } finally {
-      setRefreshing(false);
-      load(); // Failed checks also change the persisted health observation.
-    }
+    await loadTools(editing.id, editorSession.current, true);
   }
 
   async function removeServer(s: MCPServer) {
     try {
       await api.deleteMcpServer(s.id);
       toast.success(`已删除：${s.name}`);
-      setOpen(false);
+      handleOpenChange(false);
       load();
     } catch (e) {
       toast.error("删除失败：" + (e as Error).message);
@@ -435,7 +469,7 @@ export default function MCPPage() {
         ))}
       </div>
 
-      <Sheet open={open} onOpenChange={setOpen}>
+      <Sheet open={open} onOpenChange={handleOpenChange}>
         <SheetContent
           side="right"
           className="w-full data-[side=right]:sm:max-w-lg"

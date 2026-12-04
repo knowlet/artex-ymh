@@ -50,18 +50,20 @@ func writeGoalStatus(b *strings.Builder, goals []GoalStatus) {
 		b.WriteString("尚未记录结构化目标，无法据此判断任务是否完成。\n\n")
 		return
 	}
-	var met, open, unknown int
+	var met, open, abandoned, unknown int
 	for _, g := range goals {
 		switch {
 		case g.Valid && g.State == "met":
 			met++
 		case g.Valid && g.State == "open":
 			open++
+		case g.Valid && g.State == "abandoned":
+			abandoned++
 		default:
 			unknown++
 		}
 	}
-	fmt.Fprintf(b, "- 目标总数：**%d**；记录为已达成：**%d**；未达成：**%d**；状态未知：**%d**。\n\n", len(goals), met, open, unknown)
+	fmt.Fprintf(b, "- 目标总数：**%d**；记录为已达成：**%d**；未达成：**%d**；已放弃：**%d**；状态未知：**%d**。\n\n", len(goals), met, open, abandoned, unknown)
 	if met != len(goals) {
 		b.WriteString("> 目标尚未全部记录为已达成；本报告不代表任务全部完成。\n\n")
 	}
@@ -73,6 +75,8 @@ func writeGoalStatus(b *strings.Builder, goals []GoalStatus) {
 			status = "已记录达成"
 		case g.Valid && g.State == "open":
 			status = "未达成"
+		case g.Valid && g.State == "abandoned":
+			status = "已放弃"
 		}
 		label := g.Text
 		if !g.Valid {

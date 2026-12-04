@@ -11,7 +11,7 @@ import (
 func TestMCPHealthStartupSkipsServerDisabledWhileQueued(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	s := &Server{m: testManagerPG(t), ctx: ctx}
+	s := &Server{m: startupMCPHealthPG(t), ctx: ctx}
 	var fail atomic.Bool
 	var firstRequests, queuedRequests atomic.Int32
 	entered := make(chan struct{})

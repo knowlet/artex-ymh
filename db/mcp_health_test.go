@@ -15,7 +15,7 @@ func TestMCPDiscoveryPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 	m := &MCPServer{Name: fmt.Sprintf("health-%d", time.Now().UnixNano()), Transport: "http", URL: "https://mcp.example.test", Enabled: true}
 	m.ID, err = d.SaveMCP(m)
 	if err != nil {
@@ -208,5 +208,70 @@ SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND wait_event_type='Lock')`, writer
 	}
 	if health != priorHealth || len(tools) != 1 || tools[0] != "previous" {
 		t.Fatalf("canceled writer changed the previous observation/cache: health=%s tools=%v", health, tools)
+	}
+}
+
+func TestMCPDiscoveryEqualMicrosecondKeepsFirstPublication(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	m := &MCPServer{Name: fmt.Sprintf("health-tie-%d", time.Now().UnixNano()), Transport: "http", URL: "https://mcp.example.test", Enabled: true}
+	m.ID, err = d.SaveMCP(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteMCP(m.ID) })
+	// Use a non-UTC location and sub-microsecond precision deliberately: the DB
+	// boundary, not every caller, owns normalization to PostgreSQL's resolution.
+	base := time.Date(2026, 12, 5, 8, 0, 0, 0, time.FixedZone("Taipei", 8*60*60))
+	firstStarted := base.Add(100 * time.Nanosecond)
+	firstHealth := MCPHealth{CheckedAt: base.Add(time.Second), OK: true, LatencyMS: 1000}
+	accepted, err := d.SaveMCPDiscovery(t.Context(), m.ID, m.Revision, firstStarted, firstHealth, []MCPTool{{Name: "first", Description: "keep first publication"}})
+	if err != nil || !accepted {
+		t.Fatalf("initial discovery: accepted=%v err=%v", accepted, err)
+	}
+	var firstJSON string
+	var storedStarted time.Time
+	if err := d.QueryRow(`SELECT health::text,health_started_at FROM mcp_servers WHERE id=$1`, m.ID).Scan(&firstJSON, &storedStarted); err != nil {
+		t.Fatal(err)
+	}
+	if !storedStarted.Equal(base.UTC()) {
+		t.Fatalf("start time was not normalized to microseconds: %v", storedStarted)
+	}
+	for _, tc := range []struct {
+		name    string
+		started time.Time
+		ok      bool
+	}{
+		{"same instant", firstStarted, false},
+		{"earlier within same microsecond", base.Add(50 * time.Nanosecond), true},
+		{"later within same microsecond", base.Add(900 * time.Nanosecond), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accepted, err := d.SaveMCPDiscovery(t.Context(), m.ID, m.Revision, tc.started,
+				MCPHealth{CheckedAt: base.Add(2 * time.Second), OK: tc.ok, Error: "must not replace first health"}, []MCPTool{{Name: "must-not-publish"}})
+			if err != nil || accepted {
+				t.Fatalf("same-microsecond result accepted: accepted=%v err=%v", accepted, err)
+			}
+			var gotJSON string
+			var gotStarted time.Time
+			if err := d.QueryRow(`SELECT health::text,health_started_at FROM mcp_servers WHERE id=$1`, m.ID).Scan(&gotJSON, &gotStarted); err != nil {
+				t.Fatal(err)
+			}
+			tools, err := d.MCPToolsDetailed(m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotJSON != firstJSON || !gotStarted.Equal(storedStarted) || len(tools) != 1 || tools[0].Name != "first" || tools[0].Description != "keep first publication" {
+				t.Fatalf("tie changed published health/cache: health=%s started=%v tools=%+v", gotJSON, gotStarted, tools)
+			}
+		})
+	}
+	accepted, err = d.SaveMCPDiscovery(t.Context(), m.ID, m.Revision, base.Add(time.Microsecond),
+		MCPHealth{CheckedAt: base.Add(3 * time.Second), OK: true}, []MCPTool{{Name: "next-microsecond"}})
+	if err != nil || !accepted {
+		t.Fatalf("strictly newer check rejected: accepted=%v err=%v", accepted, err)
 	}
 }

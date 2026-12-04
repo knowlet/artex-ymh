@@ -42,7 +42,7 @@ FROM (SELECT payload FROM exploration_nodes
 	const pageSize = 500
 	for {
 		rows, err := tx.QueryContext(ctx, `SELECT id,kind,payload,state FROM exploration_nodes
-WHERE exploration_id=$1 AND kind IN ('finding','goal') AND ($2=0 OR id<$2)
+WHERE exploration_id=$1 AND kind IN ('finding','goal') AND ($2::bigint=0 OR id<$2)
 ORDER BY id DESC LIMIT $3`, s.expID, before, pageSize)
 		if err != nil {
 			return nil, nil, err

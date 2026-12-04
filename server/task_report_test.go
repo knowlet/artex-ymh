@@ -80,7 +80,7 @@ func TestTaskReportUsesTaskAndDirectSourceCoverage(t *testing.T) {
 	for _, item := range []struct {
 		text, state string
 	}{
-		{"已核对的目标", "met"}, {"等待核对的目标", "open"},
+		{"已核对的目标", "met"}, {"等待核对的目标", "open"}, {"主动放弃的目标", "abandoned"},
 	} {
 		if _, err := current.Store.AddNode(db.KindGoal, map[string]any{"text": item.text, "criteria": "有可核对的记录"}, 0, item.state, "test", nil); err != nil {
 			t.Fatal(err)
@@ -112,7 +112,8 @@ func TestTaskReportUsesTaskAndDirectSourceCoverage(t *testing.T) {
 	}
 	md := rec.Body.String()
 	for _, want := range []string{
-		"目标总数：**3**；记录为已达成：**1**；未达成：**1**；状态未知：**1**",
+		"目标总数：**4**；记录为已达成：**1**；未达成：**1**；已放弃：**1**；状态未知：**1**",
+		"[已放弃] 主动放弃的目标",
 		"验收标准：有可核对的记录", "本报告不代表任务全部完成",
 		"- 资产：root\\_domain 4", "关联资产：**4**；有事实记录：**3**；无事实记录：**1**",
 		"| root\\_domain | 4 | 3 | 1 |", "current finding",
@@ -158,6 +159,42 @@ FROM generate_series(1,1005) AS i`, task.ExpID); err != nil {
 	} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Errorf("large report omitted %q", want)
+		}
+	}
+}
+
+func TestTaskReportPagesBigintNodeIDs(t *testing.T) {
+	m := newTaskReportManager(t)
+	task := newTaskReportTask(t, m, "bigint report cursor", db.TaskCreateOptions{})
+	// Explicit IDs in a task-specific range exercise a second page above int32
+	// without advancing the shared sequence or requiring billions of rows.
+	const nodeCount = 503
+	baseID := int64(1)<<32 + task.ExpID*1024
+	if _, err := m.pg.Exec(`INSERT INTO exploration_nodes(id,exploration_id,kind,payload,state)
+SELECT $2::bigint+i, $1,
+       CASE WHEN i%2=1 THEN 'goal' ELSE 'finding' END,
+       CASE WHEN i%2=1
+            THEN jsonb_build_object('text',CASE WHEN i=1 THEN 'oldest bigint goal' ELSE 'goal ' || i::text END)
+            ELSE jsonb_build_object('name',CASE WHEN i=2 THEN 'oldest bigint finding' ELSE 'finding ' || i::text END,'severity','low') END,
+       CASE WHEN i=1 THEN 'open' WHEN i%2=1 THEN 'met' ELSE 'confirmed' END
+FROM generate_series(1,$3) AS i`, task.ExpID, baseID, nodeCount); err != nil {
+		t.Fatal(err)
+	}
+	findings, goals, err := task.Store.TaskReportNodes(t.Context())
+	if err != nil {
+		t.Fatalf("paginating bigint node IDs: %v", err)
+	}
+	if len(findings) != 251 || len(goals) != 252 ||
+		findings[len(findings)-1].ID != baseID+2 || goals[len(goals)-1].ID != baseID+1 {
+		t.Fatalf("bigint pagination omitted or duplicated records: findings=%d goals=%d", len(findings), len(goals))
+	}
+	rec := requestTaskReport(&Server{m: m}, task.ID)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	for _, want := range []string{"oldest bigint goal", "oldest bigint finding", "目标总数：**252**", "确认发现：**251** 个"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("bigint report omitted %q", want)
 		}
 	}
 }

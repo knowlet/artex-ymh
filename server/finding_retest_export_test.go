@@ -36,7 +36,8 @@ func TestFindingRetestHistoryInMarkdownAndZipExports(t *testing.T) {
 		VALUES ($1,'failed','fixed','{}','unfinished summary','unfinished proof')`, f.FindingID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.m.pg.Exec(`UPDATE findings SET name=$2 WHERE id=$1`, f.FindingID, strings.Repeat("證據", 100)); err != nil {
+	title := strings.Repeat("證據", 100)
+	if _, err := s.m.pg.Exec(`UPDATE findings SET name=$2 WHERE id=$1`, f.FindingID, title); err != nil {
 		t.Fatal(err)
 	}
 	for _, format := range []string{"md-single", "md-zip"} {
@@ -54,6 +55,9 @@ func TestFindingRetestHistoryInMarkdownAndZipExports(t *testing.T) {
 			if !utf8.ValidString(entry.Name) || !strings.HasSuffix(entry.Name, ".md") {
 				t.Fatal("invalid UTF-8 filename", entry.Name)
 			}
+			if !strings.Contains(entry.Name, "證據") {
+				t.Fatal("Chinese finding title missing from filename", entry.Name)
+			}
 			r, err := entry.Open()
 			if err != nil {
 				t.Fatal(err)
@@ -65,7 +69,7 @@ func TestFindingRetestHistoryInMarkdownAndZipExports(t *testing.T) {
 			}
 			out = string(raw)
 		}
-		for _, want := range []string{"共 2 次", "selected operator note", "stored retest evidence", "**结论**：已修复", "**执行状态**：执行失败", "**结论**：未完成（无最终结论）"} {
+		for _, want := range []string{title, "共 2 次", "selected operator note", "stored retest evidence", "**结论**：已修复", "**执行状态**：执行失败", "**结论**：未完成（无最终结论）"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("%s missing %q: %s", format, want, out)
 			}

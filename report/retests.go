@@ -115,10 +115,14 @@ func findingRetestMarkdown(id int64, histories []map[int64][]*db.FindingRetest, 
 	if len(histories) == 0 {
 		return ""
 	}
-	rows := make([]*db.FindingRetest, 0, len(histories[0][id]))
-	for _, row := range histories[0][id] {
-		if row != nil && row.FindingID == id {
-			rows = append(rows, row)
+	var rows []*db.FindingRetest
+	// Each optional history contributes its matching rows; callers may load
+	// history in separate batches. Keep the finding boundary for every batch.
+	for _, history := range histories {
+		for _, row := range history[id] {
+			if row != nil && row.FindingID == id {
+				rows = append(rows, row)
+			}
 		}
 	}
 	return findingRetestsMarkdown(rows, headingLevel)

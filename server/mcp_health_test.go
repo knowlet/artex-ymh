@@ -4,15 +4,85 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
+
+// Startup enumerates every MCP, so it must never use the application's DSN or
+// fall back to public tables. Use the existing explicit disposable-test DSN and
+// a fresh schema containing only the MCP tables needed by these tests.
+func startupMCPHealthPG(t *testing.T) *Manager {
+	t.Helper()
+	dsn := os.Getenv("ARTEX_AUTH_TEST_DSN")
+	if dsn == "" {
+		t.Skip("ARTEX_AUTH_TEST_DSN is unset; isolated PostgreSQL test not run")
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal("invalid isolated PostgreSQL configuration")
+	}
+	cfg.ConnectTimeout = 5 * time.Second
+	cfg.RuntimeParams["statement_timeout"] = "5000"
+	admin := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { _ = admin.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	schema := fmt.Sprintf("mcp_health_%d", time.Now().UnixNano())
+	if _, err := admin.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if _, err := admin.ExecContext(cleanupCtx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Error("remove isolated MCP schema:", err)
+		}
+	})
+	cfg.RuntimeParams["search_path"] = schema
+	pool := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { _ = pool.Close() })
+	pg := &db.DB{DB: pool}
+	raw, err := os.ReadFile("../db/schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Execute the production MCP table definitions and column migrations, without
+	// application seeds, triggers, or tables from any other schema.
+	source := string(raw)
+	for _, bounds := range [][2]string{
+		{"CREATE TABLE IF NOT EXISTS mcp_servers (", "\nDROP TRIGGER IF EXISTS trg_mcp_upd"},
+		{"CREATE TABLE IF NOT EXISTS mcp_tools_cache (", "\n-- ====================================================================="},
+	} {
+		start := strings.Index(source, bounds[0])
+		if start < 0 {
+			t.Fatalf("MCP table definition missing: %s", bounds[0])
+		}
+		end := strings.Index(source[start:], bounds[1])
+		if end < 0 {
+			t.Fatalf("MCP table definition incomplete: %s", bounds[0])
+		}
+		if _, err := pg.ExecContext(ctx, source[start:start+end]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// DeleteMCP also removes visibility references; no agent fixtures are needed.
+	if _, err := pg.ExecContext(ctx, `CREATE TABLE agent_visibility (resource_kind text NOT NULL, resource_id bigint NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	return &Manager{pg: pg}
+}
 
 // A real initialize/tools-list exchange on loopback, without invoking any tool.
 func mcpHealthFixture(t *testing.T, fail *atomic.Bool, requests *atomic.Int32, onList func()) *httptest.Server {
@@ -187,7 +257,9 @@ func TestMCPHealthRejectsConfigurationChangedInFlight(t *testing.T) {
 }
 
 func TestMCPHealthStartupRechecksCachedServers(t *testing.T) {
-	s := &Server{m: testManagerPG(t), ctx: t.Context()}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s := &Server{m: startupMCPHealthPG(t), ctx: ctx}
 	var fail atomic.Bool
 	var requests atomic.Int32
 	remote := mcpHealthFixture(t, &fail, &requests, nil)
@@ -199,5 +271,28 @@ func TestMCPHealthStartupRechecksCachedServers(t *testing.T) {
 	got := readHealthFixture(t, s, m.ID)
 	if requests.Load() == 0 || got.Health == nil || !got.Health.OK || len(got.Tools) != 1 || got.Tools[0] == "old-cache" {
 		t.Fatal("startup trusted cached tools without checking the service")
+	}
+}
+
+func TestMCPHealthCheckErrorCategoriesDoNotExposeCause(t *testing.T) {
+	const local = "MCP 本地命令无法启动，请检查命令路径、安装状态与执行权限"
+	const timeout = "MCP 连接超时，请检查服务状态与网络"
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{"PATH lookup", &exec.Error{Name: "synthetic-private-command", Err: exec.ErrNotFound}, local},
+		{"absolute missing executable", &fs.PathError{Op: "fork/exec", Path: "/private/synthetic-command", Err: fs.ErrNotExist}, local},
+		{"relative permission denied", &fs.PathError{Op: "fork/exec", Path: "./synthetic-private-command", Err: fs.ErrPermission}, local},
+		{"wrapped local startup", fmt.Errorf("synthetic-private-wrapper: %w", &fs.PathError{Op: "fork/exec", Path: "/private/synthetic-command", Err: fs.ErrPermission}), local},
+		{"timeout takes precedence", &fs.PathError{Op: "fork/exec", Path: "/private/synthetic-command", Err: context.DeadlineExceeded}, timeout},
+		{"remote failure", errors.New("https://user:synthetic-secret@example.test/?token=synthetic-token"), "MCP 连接失败，请检查服务地址、认证与传输配置"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mcpCheckError("连接", tc.cause).Error(); got != tc.want {
+				t.Fatalf("diagnostic = %q, want safe category %q", got, tc.want)
+			}
+		})
 	}
 }

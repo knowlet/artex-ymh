@@ -80,6 +80,38 @@ func TestFindingFilenameRetainsValidUTF8(t *testing.T) {
 	}
 }
 
+func TestFindingRetestExportCombinesHistories(t *testing.T) {
+	now := time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
+	f := &db.DBFinding{ID: 42, Name: "selected finding", Severity: "low"}
+	histories := []map[int64][]*db.FindingRetest{
+		nil,
+		{42: {{ID: 101, FindingID: 42, Status: "completed", Verdict: "reproduced", Notes: "first batch", CreatedAt: now}}},
+		{
+			42: {
+				nil,
+				{ID: 202, FindingID: 42, Status: "completed", Verdict: "fixed", Notes: "second batch", CreatedAt: now},
+				{ID: 303, FindingID: 99, Notes: "mismatched finding must not appear"},
+			},
+			99: {{ID: 404, FindingID: 99, Notes: "unselected finding must not appear"}},
+		},
+	}
+	for _, out := range []string{FindingsMarkdown([]*db.DBFinding{f}, now, histories...), SingleFindingMarkdown(f, now, histories...)} {
+		for _, want := range []string{"共 2 次", "first batch", "second batch", "复测 #101", "复测 #202"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing history %q:\n%s", want, out)
+			}
+		}
+		for _, forbidden := range []string{"mismatched finding must not appear", "unselected finding must not appear"} {
+			if strings.Contains(out, forbidden) {
+				t.Fatalf("history escaped the selected finding: %q", forbidden)
+			}
+		}
+		if strings.Index(out, "复测 #202") > strings.Index(out, "复测 #101") {
+			t.Fatal("combined histories not sorted newest first")
+		}
+	}
+}
+
 func TestFindingExportSectionHeadingHierarchy(t *testing.T) {
 	now := time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
 	findings := []*db.DBFinding{

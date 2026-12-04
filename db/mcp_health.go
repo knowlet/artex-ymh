@@ -20,7 +20,10 @@ type MCPHealth struct {
 // SaveMCPDiscovery publishes the check and, on success, its tool cache atomically.
 // A failed check preserves the last successful cache. An edited/deleted server or
 // a check that started before a newer completed check cannot publish stale data.
+// PostgreSQL stores microseconds: indistinguishable start times retain the first
+// published observation instead of allowing a late result to overwrite it.
 func (d *DB) SaveMCPDiscovery(ctx context.Context, serverID, revision int64, started time.Time, health MCPHealth, tools []MCPTool) (bool, error) {
+	started = started.UTC().Truncate(time.Microsecond)
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -35,7 +38,7 @@ func (d *DB) SaveMCPDiscovery(ctx context.Context, serverID, revision int64, sta
 	if err != nil {
 		return false, err
 	}
-	if current != revision || (previous.Valid && previous.Time.After(started)) {
+	if current != revision || (previous.Valid && !started.After(previous.Time)) {
 		return false, nil
 	}
 	if health.OK {
@@ -69,9 +72,9 @@ ON CONFLICT (server_id,tool_name) DO UPDATE SET description=EXCLUDED.description
 	return true, nil
 }
 
-// MCPConfigCurrent is checked immediately before dialing a queued discovery.
-// A disabled/deleted/edited snapshot must not contact its old destination even
-// when persistence would later reject the result.
+// MCPConfigCurrent admits a queued discovery snapshot immediately before dialing.
+// An edit committed before this read rejects the snapshot. Later edits invalidate
+// publication, but cannot revoke an already admitted connection or process.
 func (d *DB) MCPConfigCurrent(ctx context.Context, serverID, revision int64) (bool, error) {
 	var current bool
 	err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE id=$1 AND config_revision=$2)`, serverID, revision).Scan(&current)
