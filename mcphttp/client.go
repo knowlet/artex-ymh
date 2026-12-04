@@ -12,13 +12,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -110,6 +110,31 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 // When insecure is true, TLS certificate verification is skipped so servers that
 // present a self-signed certificate can still be reached (issue #108).
 func New(ctx context.Context, server, url string, headers map[string]string, insecure bool) (*Client, error) {
+	return newStreamable(ctx, server, url, headers, insecure, false)
+}
+
+// NewManagedLoopback connects only to the loopback MCP server started by ARTEX.
+// Operator-configured endpoints must use New, which applies the public target
+// policy. The URL check and dial check both bind this exception to 127.0.0.1.
+func NewManagedLoopback(ctx context.Context, server, rawURL string, headers map[string]string) (*Client, error) {
+	target, err := endpointpolicy.URL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(target)
+	if err != nil || u == nil {
+		return nil, errors.New("managed MCP requires a valid loopback endpoint")
+	}
+	port, portErr := strconv.Atoi(u.Port())
+	if portErr != nil || port < 1 || port > 65535 ||
+		u.Scheme != "http" || u.Hostname() != "127.0.0.1" ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		return nil, errors.New("managed MCP requires an HTTP 127.0.0.1 endpoint with an explicit port")
+	}
+	return newStreamable(ctx, server, target, headers, false, true)
+}
+
+func newStreamable(ctx context.Context, server, url string, headers map[string]string, insecure, managedLoopback bool) (*Client, error) {
 	target, err := endpointpolicy.URL(url)
 	if err != nil {
 		return nil, err
@@ -118,10 +143,7 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{Timeout: 120 * time.Second, CheckRedirect: endpointpolicy.CheckRedirect}
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	}
+	hc := &http.Client{Timeout: 120 * time.Second, CheckRedirect: endpointpolicy.CheckRedirect, Transport: mcpTransport(insecure, managedLoopback)}
 	c := &Client{
 		server:   server,
 		url:      target,
@@ -148,10 +170,7 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{CheckRedirect: endpointpolicy.CheckRedirect} // the SSE stream is intentionally long-lived.
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	}
+	hc := &http.Client{CheckRedirect: endpointpolicy.CheckRedirect, Transport: mcpTransport(insecure, false)} // the SSE stream is intentionally long-lived.
 	streamCtx, cancel := context.WithCancel(context.Background())
 	// The caller owns the handshake, not the lifetime of a successfully
 	// connected session. Stop forwarding cancellation before returning it.

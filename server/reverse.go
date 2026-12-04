@@ -423,7 +423,7 @@ func (h *PenelopeHandler) connectMCP(ctx context.Context) (*mcphttp.Client, erro
 	if url == "" {
 		return nil, fmt.Errorf("handler 未启动")
 	}
-	mc, err := mcphttp.New(ctx, "penelope", url, map[string]string{"Authorization": "Bearer " + token}, false)
+	mc, err := mcphttp.NewManagedLoopback(ctx, "penelope", url, map[string]string{"Authorization": "Bearer " + token})
 	if err != nil {
 		return nil, err
 	}
@@ -580,9 +580,9 @@ func (h *PenelopeHandler) registerPenSession(ctx context.Context, penID int) err
 		lang = strings.ToLower(ps.OS)
 	}
 	rec := &db.SessionRecord{
-		Kind:  "reverse",
-		URL:   fmt.Sprintf("reverse://%s", net.JoinHostPort(ps.IP, fmt.Sprint(ps.Port))),
-		Lang:  lang,
+		Kind:   "reverse",
+		URL:    fmt.Sprintf("reverse://%s", net.JoinHostPort(ps.IP, fmt.Sprint(ps.Port))),
+		Lang:   lang,
 		Secret: secret,
 		Status: db.SessionAlive, CreatedByTask: taskID, CreatedByIntent: intentID,
 	}

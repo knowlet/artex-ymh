@@ -12,9 +12,15 @@
 
 测试、列模型、更新全局 LLM 和保存 profile 时，空 API key 只有在提供商、规范化后的 endpoint 和代理均未改变时才复用已存凭据。更改其中任一项需要重新填写凭据；模型、限流和思考参数等普通编辑仍可保留原凭据。官方默认 URL、常见完整 API 路径、主机名大小写和默认端口会被规范化。
 
-本机和企业内网的 LLM / MCP endpoint 仍受支持。HTTP 客户端允许同来源的路径重定向，但拒绝跨 scheme、主机或端口转发 API key。ScopeSentry 更改 URL 时也要求重新提供 API key；现有私网连接用途保持可用。
+本机和企业内网的 LLM endpoint 仍受支持；企业内网 MCP endpoint 可直接配置，本机 MCP 则需按下述规则显式启用。HTTP 客户端允许同来源的路径重定向，但拒绝跨 scheme、主机或端口转发 API key。ScopeSentry 更改 URL 时也要求重新提供 API key；现有私网连接用途保持可用。
 
 MCP HTTP 的单个 JSON response、SSE 行和完整 event 均限制为 8 MiB。Legacy SSE 握手最长 120 秒并服从调用方更短的 deadline；握手完成后，调用方初始化 context 取消不会终止已建立的长期 stream。
+
+### MCP HTTP 目标地址
+
+配置的 MCP HTTP / SSE 连接默认在实际 TCP 拨号时拒绝 loopback、link-local 和云元数据地址，包括 DNS 解析及同来源重定向后的地址。需要连接受信任的本机 MCP 服务时，在 ARTEX 进程或容器环境中显式设置 `ARTEX_MCP_ALLOW_LOCAL=1`；这会放行配置的本机目标，故应仅用于已授权的部署。ARTEX 自行启动的 Penelope MCP 使用限定为 `127.0.0.1` 的内部连接，不需要此设置。
+
+MCP HTTP / SSE 不使用进程的 `HTTP_PROXY` 或 `HTTPS_PROXY`，以确保拨号检查见到 MCP 目标的真实地址；配置的 MCP endpoint 必须可由 ARTEX 直接连接。此规则不影响 LLM 代理设置或下述 stdio MCP 子进程的环境变量。
 
 stdio MCP 子进程只自动保留 PATH、HOME、临时目录、locale 和证书路径等运行所需的环境值。服务器的数据库、LLM 等其它环境值会在启动子进程前清空。MCP 明确配置的环境变量优先并会保留；依赖代理、特定 API key 或其它环境变量的 MCP 应在自己的环境配置中填写。此功能减少无意继承的凭据，不是进程沙箱。
 

@@ -13,6 +13,7 @@ import (
 )
 
 func TestLegacySSEClientDiscoverAndCall(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
 	var mu sync.Mutex
 	var stream http.ResponseWriter
 	var flusher http.Flusher
