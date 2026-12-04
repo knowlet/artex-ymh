@@ -18,6 +18,7 @@ import type {
   Conversation,
   FindingRetest,
   IntentAsset,
+  MCPServer,
   ScopeRow,
   Task,
   TaskArchive,
@@ -43,6 +44,16 @@ const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
 const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
+const mockMCPServers = structuredClone(D.mcpServers);
+const mockMCPTools = structuredClone(D.mcpToolsById);
+
+function mockMCPConfig(server: MCPServer) {
+  return JSON.stringify([
+    server.name, server.transport, server.command ?? "", server.args ?? [],
+    Object.entries(server.env ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+    server.url ?? "", server.enabled, server.insecure ?? false,
+  ]);
+}
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
 
@@ -2050,11 +2061,38 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/tools/custom/test") return { output: "（demo）工具执行输出示例。", is_error: false };
 
   // ── mcp ──
-  if (path === "/mcp" && m === "GET") return { servers: D.mcpServers };
-  if (path === "/mcp" && m === "POST") return { id: 3 };
-  if (seg[0] === "mcp" && seg[2] === "tools") return { tools: D.mcpToolsById[Number(seg[1])] ?? [] };
-  if (seg[0] === "mcp" && seg[2] === "refresh") return { tools: D.mcpToolsById[Number(seg[1])] ?? [] };
-  if (seg[0] === "mcp" && seg.length === 2 && m === "DELETE") return { deleted: Number(seg[1]) };
+  if (path === "/mcp" && m === "GET") return { servers: structuredClone(mockMCPServers) };
+  if (path === "/mcp" && m === "POST") {
+    const id = Number(b.id) || Math.max(0, ...mockMCPServers.map((s) => s.id)) + 1;
+    const index = mockMCPServers.findIndex((s) => s.id === id);
+    const current = index < 0 ? { id, name: "demo", transport: "stdio", args: [], env: {}, enabled: false } : mockMCPServers[index];
+    const saved = { ...current, ...b, id, tools: [], health: undefined } as MCPServer;
+    if (index >= 0 && mockMCPConfig(saved) === mockMCPConfig(mockMCPServers[index])) {
+      saved.tools = mockMCPServers[index].tools;
+      saved.health = mockMCPServers[index].health;
+    }
+    if (index < 0) mockMCPServers.push(saved);
+    else mockMCPServers[index] = saved;
+    return { id };
+  }
+  if (seg[0] === "mcp" && seg[2] === "tools") {
+    const server = mockMCPServers.find((s) => s.id === Number(seg[1]));
+    return { tools: (mockMCPTools[Number(seg[1])] ?? []).filter((t) => server?.tools?.includes(t.name)) };
+  }
+  if (seg[0] === "mcp" && seg[2] === "refresh" && m === "POST") {
+    const server = mockMCPServers.find((s) => s.id === Number(seg[1]));
+    if (!server) throw new Error("MCP 不存在");
+    const tools = mockMCPTools[server.id] ?? [];
+    server.tools = tools.map((t) => t.name);
+    // Synthetic observation only: mock mode never starts a process or dials a service.
+    server.health = { checked_at: new Date().toISOString(), ok: true, latency_ms: 0, tool_count: tools.length };
+    return { tools };
+  }
+  if (seg[0] === "mcp" && seg.length === 2 && m === "DELETE") {
+    const index = mockMCPServers.findIndex((s) => s.id === Number(seg[1]));
+    if (index >= 0) mockMCPServers.splice(index, 1);
+    return { deleted: Number(seg[1]) };
+  }
 
   // ── scopesentry（demo：未配置）──
   if (path === "/sync/scopesentry/status")

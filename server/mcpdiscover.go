@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net"
+	"os/exec"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -47,43 +50,109 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
 // names to mcp_tools_cache so the UI shows them without a live connection.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, err := s.m.pg.MCPConfigCurrent(ctx, m.ID, m.Revision)
+	if err != nil {
+		return errors.New("无法读取 MCP 检查配置，请检查数据库后重试")
+	}
+	if !current {
+		return errMCPCheckSuperseded
+	}
+	started := time.Now().UTC().Truncate(time.Microsecond)
+	phase := "连接"
 	cl, err := connectMCP(ctx, m)
+	var tools []db.MCPTool
+	if err == nil {
+		defer cl.Close()
+		phase = "读取工具列表"
+		var ts []actool.CoreTool
+		ts, err = cl.Tools(ctx)
+		for _, t := range ts {
+			tools = append(tools, db.MCPTool{Name: t.Name(), Description: t.Description()})
+		}
+	}
+	// Stopping the server/request says nothing about the MCP's health. Preserve
+	// the last observation, including a successful check canceled before saving.
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	health := db.MCPHealth{CheckedAt: time.Now().UTC(), OK: err == nil, LatencyMS: time.Since(started).Milliseconds()}
+	var checkErr error
 	if err != nil {
-		return err
+		checkErr = mcpCheckError(phase, err)
+		health.Error = checkErr.Error()
 	}
-	defer cl.Close()
-	ts, err := cl.Tools(ctx)
-	if err != nil {
-		return err
+	// A timed-out probe still needs to publish its timeout, while explicit caller
+	// cancellation and server shutdown must interrupt a database lock wait.
+	base := s.ctx
+	if base == nil {
+		base = context.Background()
 	}
-	tools := make([]db.MCPTool, 0, len(ts))
-	for _, t := range ts {
-		tools = append(tools, db.MCPTool{Name: t.Name(), Description: t.Description()})
+	saveCtx, cancelSave := context.WithTimeout(base, 5*time.Second)
+	defer cancelSave()
+	stopCancel := context.AfterFunc(ctx, func() {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			cancelSave()
+		}
+	})
+	defer stopCancel()
+	accepted, saveErr := s.m.pg.SaveMCPDiscovery(saveCtx, m.ID, m.Revision, started, health, tools)
+	if saveErr != nil {
+		// A database failure must not be described as a failed MCP connection, nor
+		// may it leak SQL parameters or remote tool descriptions into the response.
+		return errors.New("MCP 检查结果未保存，请检查数据库后重试")
 	}
-	if err := s.m.pg.SaveMCPTools(m.ID, tools); err != nil {
-		return err
+	if !accepted {
+		return errMCPCheckSuperseded
 	}
-	log.Printf("[mcp] %s 发现 %d 个工具并已缓存", m.Name, len(tools))
-	return nil
+	if checkErr == nil {
+		log.Printf("[mcp] #%d 检查成功：%d 个工具，%dms", m.ID, len(tools), health.LatencyMS)
+	}
+	return checkErr
 }
 
-// discoverEmptyMCPsOnStartup fills the tool cache for any enabled MCP that has none
-// yet (notably the seeded browser MCP on first run). Runs sequentially in one
-// goroutine so we never spawn many stdio servers (npx) at once, and never blocks
-// startup. Best-effort: a failure leaves the cache empty to retry next start.
-func (s *Server) discoverEmptyMCPsOnStartup() {
+var errMCPCheckSuperseded = errors.New("MCP 配置或检查结果已更新，请重新检查")
+
+// mcpCheckError deliberately reports only local categories. MCP errors can carry
+// arbitrary response bodies, URLs, arguments, headers and credential values;
+// substring redaction cannot safely enumerate every encoding of those secrets.
+func mcpCheckError(phase string, cause error) error {
+	var executable *exec.Error
+	var network net.Error
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded), errors.As(cause, &network) && network.Timeout():
+		return fmt.Errorf("MCP %s超时，请检查服务状态与网络", phase)
+	case errors.As(cause, &executable):
+		return errors.New("MCP 本地命令无法启动，请检查命令路径、安装状态与执行权限")
+	default:
+		return fmt.Errorf("MCP %s失败，请检查服务地址、认证与传输配置", phase)
+	}
+}
+
+// checkMCPHealthOnStartup checks every enabled server, including cached ones.
+// Checks are sequential and bounded, run asynchronously, and stop on shutdown.
+// Cached tool names alone never imply a working connection.
+func (s *Server) checkMCPHealthOnStartup() {
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
-		log.Printf("[mcp] 启动自动发现: 读取列表失败: %v", err)
+		log.Printf("[mcp] 启动检查: 无法读取服务器配置")
 		return
 	}
 	for _, m := range servers {
-		if !m.Enabled || len(m.Tools) > 0 {
+		if s.ctx.Err() != nil {
+			return
+		}
+		if !m.Enabled {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)
 		if err := s.discoverAndCacheMCP(ctx, m); err != nil {
-			log.Printf("[mcp] 启动自动发现 %s 失败: %v", m.Name, err)
+			log.Printf("[mcp] #%d 启动检查: %v", m.ID, err)
 		}
 		cancel()
 	}

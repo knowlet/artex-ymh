@@ -57,7 +57,7 @@ jobs:
           command -v curl
           command -v python3
           psql "$ARTEX_AUTH_TEST_DSN" -v ON_ERROR_STOP=1 -c 'SELECT 1'
-      - name: Focused security regressions (require execution, report skips)
+      - name: Focused security, reliability and report regressions (require execution)
         run: |
           python3 - <<'PY'
           import json
@@ -69,6 +69,15 @@ jobs:
           files = sorted(set(pathlib.Path('.').glob('**/*security*_test.go')) | {
               pathlib.Path('server/auth_test.go'),
               pathlib.Path('internal/endpoint/asset_url_test.go'),
+              pathlib.Path('llmpool/health_accounting_test.go'),
+              pathlib.Path('db/mcp_health_test.go'),
+              pathlib.Path('db/finding_retest_export_test.go'),
+              pathlib.Path('report/task_context_test.go'),
+              pathlib.Path('report/retests_test.go'),
+              pathlib.Path('server/mcp_health_test.go'),
+              pathlib.Path('server/mcp_health_queue_test.go'),
+              pathlib.Path('server/task_report_test.go'),
+              pathlib.Path('server/finding_retest_export_test.go'),
           })
           module = re.search(r'^module\s+(\S+)', pathlib.Path('go.mod').read_text(), re.M)[1]
           expected = set()
@@ -81,6 +90,12 @@ jobs:
               packages.add('./' + package)
               expected.update((module + '/' + package, name) for name in names)
           required_pg = {
+              (module + '/db', 'TestMCPDiscoveryPersistence'),
+              (module + '/db', 'TestFindingRetestExportSelectionAndPrivacy'),
+              (module + '/server', 'TestMCPHealthDiscoveryAndFailure'),
+              (module + '/server', 'TestMCPHealthRejectsConfigurationChangedInFlight'),
+              (module + '/server', 'TestTaskReportUsesTaskAndDirectSourceCoverage'),
+              (module + '/server', 'TestFindingRetestHistoryInMarkdownAndZipExports'),
               (module + '/server', 'TestSecurityPGBootstrapOneWinner'),
               (module + '/server', 'TestSecurityPGAuthBodyLimit'),
               (module + '/server', 'TestSecurityPGResetRevokesAndRollsBack'),
@@ -126,6 +141,8 @@ jobs:
             ./server ./mcphttp ./selfupdate \
             -run '^(TestLogSink|TestUpdateAndRollback|TestUpdateRoutesReject|TestConcurrentRollbacks|TestSettlePreserves|TestNewSSEHandshake|TestLoginThrottle|TestSecurityPGConcurrent)'
           go test -race -v -count=1 -p=1 -timeout=10m ./traffic
+          go test -race -count=1 -p=1 -timeout=10m ./llmpool ./db ./server \
+            -run '^(TestStreamFault|TestCallerAndRequest|TestSuccessfulRequests|TestInterruptedConsumption|TestMCPDiscovery|TestMCPHealth)'
       - name: Full Go regression and vet gates (baseline failures remain failures)
         id: candidate_gate
         run: |
@@ -211,9 +228,18 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Existing authentication and URL safety regressions
-        run: node --test web/src/lib/auth-refresh.test.mjs web/src/lib/safe-href.test.mjs
+        run: node --test web/src/lib/auth-refresh.test.mjs web/src/lib/safe-href.test.mjs web/src/lib/mcp-health.test.mjs
       - run: npm ci
         working-directory: web
       - name: Type check notification security options
         run: npx tsc --noEmit
+        working-directory: web
+      - name: Verify Playwright suite selection
+        run: npm run test:e2e:config
+        working-directory: web
+      - name: Install Chromium for synthetic MCP UI regression
+        run: npx playwright install --with-deps chromium
+        working-directory: web
+      - name: MCP observations and cached-tool browser regression
+        run: npm run e2e:mcp
         working-directory: web

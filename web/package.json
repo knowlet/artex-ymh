@@ -15,6 +15,7 @@
     "prepare": "husky",
     "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts",
     "e2e:advisory": "playwright test -c playwright.advisory.config.ts",
+    "e2e:mcp": "playwright test -c playwright.mcp.config.ts",
     "test:e2e:config": "node --test playwright-suites.test.cjs"
   },
   "lint-staged": {

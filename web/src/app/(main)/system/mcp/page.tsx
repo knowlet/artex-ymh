@@ -22,6 +22,7 @@ import {
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type { MCPServer, MCPTool, Agent } from "@/lib/types";
+import { MCPHealthStatus } from "@/components/mcp-health";
 
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
@@ -63,6 +64,7 @@ export default function MCPPage() {
       .mcpServers()
       .then((ss) => {
         setServers(ss);
+        setEditing((current) => current ? ss.find((s) => s.id === current.id) ?? current : null);
         ss.forEach((s) =>
           api
             .resourceVisibility("mcp", s.id)
@@ -172,6 +174,7 @@ export default function MCPPage() {
         enabled: editing ? editing.enabled : true,
         ...base,
       });
+      if (editing) await loadTools(editing.id);
       toast.success(editing ? "已保存" : "已添加 MCP 服务器");
       if (!editing) setOpen(false);
       load();
@@ -189,11 +192,11 @@ export default function MCPPage() {
       const t = await api.refreshMcpServer(editing.id);
       setTools(t);
       toast.success(`发现 ${t.length} 个工具`);
-      load();
     } catch (e) {
       toast.error("刷新失败：" + (e as Error).message);
     } finally {
       setRefreshing(false);
+      load(); // Failed checks also change the persisted health observation.
     }
   }
 
@@ -331,10 +334,12 @@ export default function MCPPage() {
   function renderTools() {
     return (
       <div className="flex flex-col gap-3 py-4">
+        {editing && <MCPHealthStatus server={editing} />}
+        <p className="text-muted-foreground text-xs">工具清單為快取；檢查只連線並讀取工具清單，不會執行工具。</p>
         <div className="flex items-center justify-between">
           <span className="text-muted-foreground text-sm">{tools.length} 个工具</span>
           <Button size="sm" variant="outline" disabled={refreshing} onClick={refreshTools}>
-            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> 刷新
+            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> 檢查連線並更新工具
           </Button>
         </div>
         {toolsLoading ? (
@@ -407,8 +412,9 @@ export default function MCPPage() {
               </div>
             </CardHeader>
             <CardContent className="grid gap-3">
+              <MCPHealthStatus server={s} />
               <p className="text-muted-foreground text-sm">
-                {s.tools && s.tools.length > 0 ? `${s.tools.length} 个工具` : "尚未发现工具"}
+                {s.tools && s.tools.length > 0 ? `${s.tools.length} 個快取工具` : "尚無快取工具"}
               </p>
               <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
                 <span className="text-muted-foreground text-xs">可见性（按 Agent 授权）</span>

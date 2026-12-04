@@ -19,6 +19,11 @@ type Input struct {
 	GeneratedAt time.Time
 	AssetCounts map[string]int
 	Findings    []*db.Node
+	// Goals is nil for legacy callers; an empty, non-nil slice explicitly
+	// reports that no structured goals have been recorded.
+	Goals []GoalStatus
+	// Coverage uses the task and its direct source tasks, never global assets.
+	Coverage *db.Coverage
 }
 
 type findingView struct {
@@ -48,8 +53,8 @@ var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, ""
 // Markdown renders the report.
 func Markdown(in Input) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# 渗透测试报告 — %s\n\n", nz(in.Title, "未命名任务"))
-	fmt.Fprintf(&b, "- **任务目标**：%s\n", nz(in.Goal, "（未指定）"))
+	fmt.Fprintf(&b, "# 渗透测试报告 — %s\n\n", plainText(nz(in.Title, "未命名任务")))
+	fmt.Fprintf(&b, "- **任务目标**：%s\n", plainText(nz(in.Goal, "（未指定）")))
 	fmt.Fprintf(&b, "- **生成时间**：%s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
 
 	// summary
@@ -65,9 +70,18 @@ func Markdown(in Input) string {
 		if i > 0 {
 			b.WriteString("、")
 		}
-		fmt.Fprintf(&b, "%s %d", t, in.AssetCounts[t])
+		fmt.Fprintf(&b, "%s %d", plainText(t), in.AssetCounts[t])
+	}
+	if len(types) == 0 {
+		if in.Coverage != nil && in.Coverage.Enabled {
+			b.WriteString("当前任务上下文无关联资产")
+		} else {
+			b.WriteString("未统计")
+		}
 	}
 	b.WriteString("\n\n")
+	writeGoalStatus(&b, in.Goals)
+	writeCoverage(&b, in.Coverage)
 
 	// findings
 	fmt.Fprintf(&b, "## 发现\n\n")

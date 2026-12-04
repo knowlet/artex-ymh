@@ -76,9 +76,9 @@ func (p *Pool) Head() *Member { return p.members[0] }
 // event. Once text or a tool_use has reached the caller, re-sending the same
 // request to another model would duplicate output and corrupt the conversation
 // history — so a mid-stream failure is surfaced as-is and left to the agent
-// harness's resume logic. Fortunately the failures this exists for (402 no
-// credit, 401 bad key, 429, 5xx) all surface during request establishment,
-// before the body is read, so they always land in the safe window.
+// harness's resume logic. Provider faults still update the circuit breaker,
+// so subsequent requests can skip an unhealthy member without replaying the
+// partially delivered request.
 func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	order := p.order(req)
 	return func(yield func(llm.StreamEvent, error) bool) {
@@ -87,9 +87,14 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 			emitted := false
 			var failed error
 			for ev, err := range m.Prov.Stream(ctx, req) {
-				if err != nil && !emitted && shouldFailover(ctx, err) {
-					failed = err
-					break // safe window: nothing reached the caller yet
+				if err != nil && shouldFailover(ctx, err) {
+					// A failed stream affects provider health even after output has
+					// reached the caller. Only replay is limited to the safe window.
+					p.recordFailure(m, err)
+					if !emitted {
+						failed = err
+						break
+					}
 				}
 				emitted = true
 				if !yield(ev, err) {
@@ -100,14 +105,13 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 				}
 			}
 			if failed == nil {
-				p.health.Pass(m.ID) // completed (or failed in a non-failover way)
+				// Cancellation and early consumer exits are not proof of recovery.
+				if ctx.Err() == nil {
+					p.health.Pass(m.ID)
+				}
 				return
 			}
 			lastErr = failed
-			hard := isHardFailure(failed)
-			if p.health.Trip(m.ID, trimErr(failed), hard) {
-				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
-			}
 			if i+1 < len(order) {
 				n := order[i+1]
 				log.Printf("[llmpool] LLM 故障转移：%q(%s) → %q(%s)，原因：%s",
@@ -133,20 +137,18 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 	for i, m := range order {
 		msg, sr, usage, err := m.Prov.Complete(ctx, req)
 		if err == nil {
-			p.health.Pass(m.ID)
+			if ctx.Err() == nil {
+				p.health.Pass(m.ID)
+			}
 			return msg, sr, usage, nil
 		}
 		if !shouldFailover(ctx, err) {
-			// Non-failover error (e.g. ctx cancel, deterministic 4xx): surface as-is
-			// without tripping health, matching Stream's non-failover path.
-			p.health.Pass(m.ID)
+			// Caller/request errors neither blame the provider nor demonstrate
+			// recovery. Keep its previous health state, as Stream does.
 			return llm.Message{}, "", llm.Usage{}, err
 		}
 		lastErr = err
-		hard := isHardFailure(err)
-		if p.health.Trip(m.ID, trimErr(err), hard) {
-			log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
-		}
+		p.recordFailure(m, err)
 		if i+1 < len(order) {
 			n := order[i+1]
 			log.Printf("[llmpool] LLM 故障转移：%q(%s) → %q(%s)，原因：%s",
@@ -158,6 +160,15 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 	}
 	log.Printf("[llmpool] 轮询链已耗尽(%d 个配置全部失败)，最后错误：%s", len(order), trimErr(lastErr))
 	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w：%v", ErrExhausted, lastErr)
+}
+
+// recordFailure accounts for a provider fault independently of whether retrying
+// the request is safe. Callers have already excluded caller/request errors.
+func (p *Pool) recordFailure(m *Member, err error) {
+	msg := trimErr(err)
+	if p.health.Trip(m.ID, msg, isHardFailure(err)) {
+		log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, msg)
+	}
 }
 
 // order picks the members to try, in order: skip those in a cooling-off window

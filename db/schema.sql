@@ -879,6 +879,10 @@ ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_transport_check
     CHECK (transport IN ('stdio','http','sse'));
 -- 旧库补列(schema.sql 每次启动都会 Exec)。
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS insecure BOOLEAN NOT NULL DEFAULT false;
+-- Health is the last completed discovery, never an assertion of current availability.
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS config_revision BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS health JSONB;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS health_started_at TIMESTAMPTZ;
 DROP TRIGGER IF EXISTS trg_mcp_upd ON mcp_servers;
 CREATE TRIGGER trg_mcp_upd BEFORE UPDATE ON mcp_servers
     FOR EACH ROW EXECUTE PROCEDURE set_updated_at();

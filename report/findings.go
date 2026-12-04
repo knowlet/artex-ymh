@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -35,7 +36,7 @@ func findingTitle(f *db.DBFinding) string {
 
 // FindingsMarkdown 把一批 findings 整合成一份汇总报告(摘要 + 按严重等级分组,
 // 每条含类别/状态/所属任务/证据/详细报告)。
-func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
+func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time, retests ...map[int64][]*db.FindingRetest) string {
 	items := append([]*db.DBFinding(nil), fs...)
 	sortFindingsForExport(items)
 
@@ -91,13 +92,14 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 			b.WriteString("\n\n")
 		}
 		b.WriteString(findingTrafficMarkdown(f, false))
+		b.WriteString(findingRetestMarkdown(f.ID, retests, 4))
 		b.WriteString("---\n\n")
 	}
 	return b.String()
 }
 
 // SingleFindingMarkdown 渲染单条漏洞为一份独立 Markdown(用于「一漏洞一文件」打包)。
-func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
+func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time, retests ...map[int64][]*db.FindingRetest) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# [%s] %s\n\n", strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
 	if f.VulnClass != "" {
@@ -127,6 +129,7 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 		b.WriteString("\n")
 	}
 	b.WriteString(findingTrafficMarkdown(f, true))
+	b.WriteString(findingRetestMarkdown(f.ID, retests, 2))
 	return b.String()
 }
 
@@ -147,6 +150,9 @@ func FindingFilename(f *db.DBFinding) string {
 	name = path.Base(name)
 	if len(name) > 120 {
 		name = name[:120]
+		for !utf8.ValidString(name) {
+			name = name[:len(name)-1]
+		}
 	}
 	return name + ".md"
 }
@@ -213,7 +219,13 @@ func findingTrafficMarkdown(f *db.DBFinding, attachments bool) string {
 		return ""
 	}
 	var out strings.Builder
-	out.WriteString("\n## 关联流量证据\n\n")
+	// Attached evidence belongs to a standalone finding document (H1); the
+	// combined report nests each finding under H3, so its sections use H4.
+	heading := "####"
+	if attachments {
+		heading = "##"
+	}
+	fmt.Fprintf(&out, "\n%s 关联流量证据\n\n", heading)
 	fmt.Fprintf(&out, "证据版本：%d；绑定数量：%d。\n\n", f.EvidenceVersion, len(f.TrafficBindings))
 	if stale {
 		out.WriteString("证据已变更，详细报告待更新。\n\n")

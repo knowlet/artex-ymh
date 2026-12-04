@@ -7,7 +7,7 @@ const healthURL = useExternalBase ? `${baseURL.replace(/\/$/, "")}/api/health` :
 
 export default defineConfig({
   testDir: "./e2e",
-  testIgnore: "**/advisory-auto.spec.ts",
+  testIgnore: ["**/advisory-auto.spec.ts", "**/mcp-health.spec.ts"],
   timeout: 60_000,
   expect: { timeout: 15_000 },
   fullyParallel: false,

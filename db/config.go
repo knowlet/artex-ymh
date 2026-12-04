@@ -856,24 +856,32 @@ type MCPServer struct {
 	Env       json.RawMessage `json:"env"`
 	URL       string          `json:"url,omitempty"`
 	Enabled   bool            `json:"enabled"`
-	Insecure  bool            `json:"insecure"`        // http: skip TLS cert verification (self-signed servers, issue #108)
-	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
+	Insecure  bool            `json:"insecure"`         // http: skip TLS cert verification (self-signed servers, issue #108)
+	Tools     []string        `json:"tools,omitempty"`  // cached tool names (mcp_tools_cache)
+	Health    *MCPHealth      `json:"health,omitempty"` // last discovery; absent after configuration changes
+	Revision  int64           `json:"-"`                // binds discoveries to the configuration actually checked
 }
 
 func (d *DB) ListMCP() ([]*MCPServer, error) {
-	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
+	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure,config_revision,health FROM mcp_servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	var out []*MCPServer
 	for rows.Next() {
 		var m MCPServer
-		var args, env []byte
-		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); err != nil {
+		var args, env, health []byte
+		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure, &m.Revision, &health); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
+		if len(health) > 0 {
+			if err := json.Unmarshal(health, &m.Health); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("decode MCP health: %w", err)
+			}
+		}
 		out = append(out, &m)
 	}
 	if err := rows.Err(); err != nil {
@@ -930,25 +938,6 @@ func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
 	return out, rows.Err()
 }
 
-// SaveMCPTools replaces the cached tool list for a server (called after discovery).
-func (d *DB) SaveMCPTools(serverID int64, tools []MCPTool) error {
-	tx, err := d.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM mcp_tools_cache WHERE server_id=$1`, serverID); err != nil {
-		return err
-	}
-	for _, t := range tools {
-		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
-ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
 func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	args, env := string(m.Args), string(m.Env)
 	if args == "" {
@@ -959,13 +948,46 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	}
 	if m.ID == 0 {
 		var id int64
-		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
-			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id)
+		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id,config_revision`,
+			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id, &m.Revision)
 		return id, err
 	}
-	_, err := d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
-		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID)
-	return m.ID, err
+	tx, err := d.Begin()
+	if err != nil {
+		return m.ID, err
+	}
+	defer tx.Rollback()
+	var revision int64
+	var unchanged bool
+	err = tx.QueryRow(`SELECT config_revision,
+(ROW(name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure)
+ IS NOT DISTINCT FROM ROW($1::text,$2::text,$3::text,$4::jsonb,$5::jsonb,$6::text,$7::boolean,$8::boolean))
+FROM mcp_servers WHERE id=$9 FOR UPDATE`,
+		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID).Scan(&revision, &unchanged)
+	if err != nil {
+		return m.ID, err
+	}
+	if unchanged {
+		if err := tx.Commit(); err != nil {
+			return m.ID, err
+		}
+		m.Revision = revision
+		return m.ID, nil
+	}
+	err = tx.QueryRow(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8,
+config_revision=config_revision+1,health=NULL,health_started_at=NULL WHERE id=$9 RETURNING config_revision`,
+		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID).Scan(&revision)
+	if err != nil {
+		return m.ID, err
+	}
+	if _, err := tx.Exec(`DELETE FROM mcp_tools_cache WHERE server_id=$1`, m.ID); err != nil {
+		return m.ID, err
+	}
+	if err := tx.Commit(); err != nil {
+		return m.ID, err
+	}
+	m.Revision, m.Health, m.Tools = revision, nil, nil
+	return m.ID, nil
 }
 
 func (d *DB) DeleteMCP(id int64) error {
