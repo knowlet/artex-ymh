@@ -22,6 +22,7 @@ import {
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type { MCPServer, MCPTool, Agent } from "@/lib/types";
+import { MCPHealthStatus } from "@/components/mcp-health";
 
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
@@ -56,6 +57,9 @@ export default function MCPPage() {
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
+  // A new object also distinguishes closing and reopening the same server.
+  const editorSession = React.useRef<{ id: number | null } | null>(null);
+  const toolsRequest = React.useRef(0);
 
   const load = React.useCallback(() => {
     api.agents().then(setAgents).catch(() => {});
@@ -63,6 +67,7 @@ export default function MCPPage() {
       .mcpServers()
       .then((ss) => {
         setServers(ss);
+        setEditing((current) => current ? ss.find((s) => s.id === current.id) ?? current : null);
         ss.forEach((s) =>
           api
             .resourceVisibility("mcp", s.id)
@@ -99,15 +104,35 @@ export default function MCPPage() {
       .join("\n");
   }
 
+  function beginEditor(id: number | null) {
+    const session = { id };
+    editorSession.current = session;
+    toolsRequest.current++;
+    setSaving(false);
+    setTools([]);
+    setToolsLoading(false);
+    setRefreshing(false);
+    return session;
+  }
+
+  function handleOpenChange(nextOpen: boolean) {
+    if (!nextOpen) {
+      editorSession.current = null;
+      toolsRequest.current++;
+    }
+    setOpen(nextOpen);
+  }
+
   function openAdd() {
+    beginEditor(null);
     setEditing(null);
     setForm(emptyForm);
-    setTools([]);
     setTab("config");
     setOpen(true);
   }
 
   function openEdit(s: MCPServer) {
+    const session = beginEditor(s.id);
     setEditing(s);
     setForm({
       name: s.name,
@@ -120,21 +145,40 @@ export default function MCPPage() {
     });
     setTab("config");
     setOpen(true);
-    loadTools(s.id);
+    loadTools(s.id, session);
   }
 
-  async function loadTools(id: number) {
-    setToolsLoading(true);
+  async function loadTools(id: number, session = editorSession.current, refresh = false) {
+    // A save may finish after the user has switched editors. Reject it before
+    // starting a read, so it cannot invalidate the new editor's active request.
+    if (!session || session.id !== id || editorSession.current !== session) return;
+    const request = ++toolsRequest.current;
+    const isCurrent = () => editorSession.current === session && toolsRequest.current === request;
+    setToolsLoading(!refresh);
+    setRefreshing(refresh);
     try {
-      setTools(await api.mcpTools(id));
-    } catch {
-      setTools([]);
+      const result = await (refresh ? api.refreshMcpServer(id) : api.mcpTools(id));
+      if (isCurrent()) {
+        setTools(result);
+        if (refresh) toast.success(`发现 ${result.length} 个工具`);
+      }
+    } catch (e) {
+      if (isCurrent()) {
+        if (refresh) toast.error("刷新失败：" + (e as Error).message);
+        else setTools([]);
+      }
     } finally {
-      setToolsLoading(false);
+      if (isCurrent()) {
+        setToolsLoading(false);
+        setRefreshing(false);
+      }
+      if (refresh) load(); // Failed checks also change the persisted observation.
     }
   }
 
   async function saveForm() {
+    const session = editorSession.current;
+    if (!session) return;
     if (!form.name.trim()) {
       toast.error("请填写名称");
       return;
@@ -172,36 +216,29 @@ export default function MCPPage() {
         enabled: editing ? editing.enabled : true,
         ...base,
       });
-      toast.success(editing ? "已保存" : "已添加 MCP 服务器");
-      if (!editing) setOpen(false);
+      if (editing) await loadTools(editing.id, session);
+      if (editorSession.current === session) {
+        toast.success(editing ? "已保存" : "已添加 MCP 服务器");
+        if (!editing) handleOpenChange(false);
+      }
       load();
     } catch (e) {
-      toast.error("保存失败：" + (e as Error).message);
+      if (editorSession.current === session) toast.error("保存失败：" + (e as Error).message);
     } finally {
-      setSaving(false);
+      if (editorSession.current === session) setSaving(false);
     }
   }
 
   async function refreshTools() {
     if (!editing) return;
-    setRefreshing(true);
-    try {
-      const t = await api.refreshMcpServer(editing.id);
-      setTools(t);
-      toast.success(`发现 ${t.length} 个工具`);
-      load();
-    } catch (e) {
-      toast.error("刷新失败：" + (e as Error).message);
-    } finally {
-      setRefreshing(false);
-    }
+    await loadTools(editing.id, editorSession.current, true);
   }
 
   async function removeServer(s: MCPServer) {
     try {
       await api.deleteMcpServer(s.id);
       toast.success(`已删除：${s.name}`);
-      setOpen(false);
+      handleOpenChange(false);
       load();
     } catch (e) {
       toast.error("删除失败：" + (e as Error).message);
@@ -331,10 +368,12 @@ export default function MCPPage() {
   function renderTools() {
     return (
       <div className="flex flex-col gap-3 py-4">
+        {editing && <MCPHealthStatus server={editing} />}
+        <p className="text-muted-foreground text-xs">工具清單為快取；檢查只連線並讀取工具清單，不會執行工具。</p>
         <div className="flex items-center justify-between">
           <span className="text-muted-foreground text-sm">{tools.length} 个工具</span>
           <Button size="sm" variant="outline" disabled={refreshing} onClick={refreshTools}>
-            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> 刷新
+            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> 檢查連線並更新工具
           </Button>
         </div>
         {toolsLoading ? (
@@ -407,8 +446,9 @@ export default function MCPPage() {
               </div>
             </CardHeader>
             <CardContent className="grid gap-3">
+              <MCPHealthStatus server={s} />
               <p className="text-muted-foreground text-sm">
-                {s.tools && s.tools.length > 0 ? `${s.tools.length} 个工具` : "尚未发现工具"}
+                {s.tools && s.tools.length > 0 ? `${s.tools.length} 個快取工具` : "尚無快取工具"}
               </p>
               <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
                 <span className="text-muted-foreground text-xs">可见性（按 Agent 授权）</span>
@@ -429,7 +469,7 @@ export default function MCPPage() {
         ))}
       </div>
 
-      <Sheet open={open} onOpenChange={setOpen}>
+      <Sheet open={open} onOpenChange={handleOpenChange}>
         <SheetContent
           side="right"
           className="w-full data-[side=right]:sm:max-w-lg"

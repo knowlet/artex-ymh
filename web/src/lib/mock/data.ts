@@ -3176,6 +3176,7 @@ export const mcpServers: MCPServer[] = [
     env: {},
     enabled: true,
     tools: ["host_info", "search", "dns_resolve"],
+    health: { checked_at: "2026-12-05T03:00:00+08:00", ok: true, latency_ms: 120, tool_count: 3 },
   },
   {
     id: 2,
@@ -3186,6 +3187,7 @@ export const mcpServers: MCPServer[] = [
     env: {},
     enabled: true,
     tools: ["browser_navigate", "browser_click", "browser_snapshot"],
+    health: { checked_at: "2026-12-05T03:00:00+08:00", ok: false, latency_ms: 45, tool_count: 0, error: "（示範資料）本地命令無法啟動，請檢查安裝狀態。" },
   },
 ];
 

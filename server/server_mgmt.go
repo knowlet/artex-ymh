@@ -909,7 +909,7 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		m.ID = id
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf("[mcp] %s 添加后工具发现失败: %v", m.Name, derr)
+			log.Printf("[mcp] #%d 添加后检查: %v", m.ID, derr)
 		}
 		cancel()
 	}
@@ -956,6 +956,10 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if err := s.discoverAndCacheMCP(ctx, target); err != nil {
+		if errors.Is(err, errMCPCheckSuperseded) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeErr(w, 502, "工具发现失败："+err.Error())
 		return
 	}

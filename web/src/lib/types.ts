@@ -1180,6 +1180,13 @@ export interface MCPServer {
   enabled: boolean;
   insecure?: boolean; // http: skip TLS cert verification (self-signed servers)
   tools?: string[]; // mcp_tools_cache (names only, for the count)
+  health?: {
+    checked_at: string;
+    ok: boolean;
+    latency_ms: number;
+    tool_count: number;
+    error?: string;
+  };
 }
 
 export interface MCPTool {
