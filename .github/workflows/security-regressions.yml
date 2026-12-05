@@ -210,8 +210,8 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Existing authentication and URL safety regressions
-        run: node --test web/src/lib/auth-refresh.test.mjs web/src/lib/safe-href.test.mjs
+      - name: Authentication, URL safety and remediation reporting regressions
+        run: node --test web/src/lib/auth-refresh.test.mjs web/src/lib/safe-href.test.mjs web/src/lib/finding-remediation-trend.test.mjs
       - run: npm ci
         working-directory: web
       - name: Type check notification security options

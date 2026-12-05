@@ -41,6 +41,8 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { FindingRemediationTrend } from "./_components/finding-remediation-trend";
+
 // ── chart constants ───────────────────────────────────────────────────────────
 
 const dailyTrendConfig = {
@@ -133,6 +135,7 @@ export default function DashboardPage() {
   // data state
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
+  const [findingsSnapshotAt, setFindingsSnapshotAt] = React.useState<number | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [settings, setSettings] = React.useState<Settings | null>(null);
   const [pending, setPending] = React.useState<InterceptPending[]>([]);
@@ -198,6 +201,7 @@ export default function DashboardPage() {
         ]);
         if (!alive) return;
         setFindings(findings);
+        setFindingsSnapshotAt(Date.now());
         setStats(stats);
         setSettings(settings);
         setPending(pending);
@@ -843,6 +847,8 @@ export default function DashboardPage() {
           </div>
         </div>
       </Card>
+
+      <FindingRemediationTrend findings={findings} snapshotAt={findingsSnapshotAt} />
 
       {/* ── Row 3: 活动流 | 发现 ── */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
