@@ -1,28 +1,28 @@
 {
   "files": [
     {
-      "bytes": 1668462,
+      "bytes": 1725084,
       "license": "CC0-1.0",
       "name": "cisa-kev",
       "path": "vulnerability-intel.json",
-      "sha256": "1676bb0c130d8c6382a57f556318277bf27bfd7ab39149352505e1b1ddaa349c",
-      "source_date": "2026-11-13T20:24:18.3008Z"
+      "sha256": "0f861f76ae4c4892ad3d96d1e9d325b30905ffb6f53bc971fcfec18cc6a36353",
+      "source_date": "2026-12-04T18:49:17.5459Z"
     },
     {
       "bytes": 8120,
       "license": "MIT",
       "name": "projectdiscovery-releases",
       "path": "projectdiscovery-lock.json",
-      "sha256": "aeccd457a35a6e110376fe6e19502cb18c5e4d13aa8f460e478e79701b7b2f9f",
-      "source_date": "2026-11-12T05:28:27Z"
+      "sha256": "0828b2d71fef19c7eeba6e1eb8357b0028a46fd07e5d1a9b85358b2213d3239e",
+      "source_date": "2026-12-04T11:04:21Z"
     },
     {
-      "bytes": 1302014,
+      "bytes": 1395822,
       "license": "MIT",
       "name": "nuclei-cve-index",
       "path": "nuclei-cve-index.json",
-      "sha256": "19c340d5ee9bc4b57f656f0be0abbc5c4b4d5d1253748e95c8cc3f187732727c",
-      "source_date": "2026-11-12T05:28:27Z"
+      "sha256": "7b0d363b8ecbb0842c669216c276115da7e16215a21ab58fe0d60052a19796ce",
+      "source_date": "2026-12-04T11:04:21Z"
     }
   ],
   "kind": "artex-discovery-intelligence",

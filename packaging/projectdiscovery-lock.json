@@ -33,27 +33,27 @@
     {
       "name": "httpx",
       "repository": "projectdiscovery/httpx",
-      "version": "v1.12.0",
-      "commit": "4b6a9a9d476f94a4f3a630f37051f5671ecfb1f8",
+      "version": "v1.13.0",
+      "commit": "b261de9cf72010185fb6e4ebb8967f0c8bdff147",
       "license": "MIT",
-      "release_url": "https://github.com/projectdiscovery/httpx/releases/tag/v1.12.0",
-      "release_published_at": "2026-09-08T13:36:33Z",
-      "source_url": "https://github.com/projectdiscovery/httpx/tree/4b6a9a9d476f94a4f3a630f37051f5671ecfb1f8",
+      "release_url": "https://github.com/projectdiscovery/httpx/releases/tag/v1.13.0",
+      "release_published_at": "2026-12-02T07:53:45Z",
+      "source_url": "https://github.com/projectdiscovery/httpx/tree/b261de9cf72010185fb6e4ebb8967f0c8bdff147",
       "assets": [
         {
-          "name": "httpx_1.12.0_checksums.txt",
-          "url": "https://github.com/projectdiscovery/httpx/releases/download/v1.12.0/httpx_1.12.0_checksums.txt",
-          "sha256": "541586a8d1bc7e30f3f31ff954baca6ac3e02cd74363378b7773375a78259c02"
+          "name": "httpx_1.13.0_checksums.txt",
+          "url": "https://github.com/projectdiscovery/httpx/releases/download/v1.13.0/httpx_1.13.0_checksums.txt",
+          "sha256": "e156653c551565cd40811e5e2b84bf53fa8df4d9341bf81df421c21c7d107227"
         },
         {
-          "name": "httpx_1.12.0_linux_amd64.zip",
-          "url": "https://github.com/projectdiscovery/httpx/releases/download/v1.12.0/httpx_1.12.0_linux_amd64.zip",
-          "sha256": "9d8439e8b6c9aa7d1e2314817a392e00d5178da3af5652f7475f88868f418f76"
+          "name": "httpx_1.13.0_linux_amd64.zip",
+          "url": "https://github.com/projectdiscovery/httpx/releases/download/v1.13.0/httpx_1.13.0_linux_amd64.zip",
+          "sha256": "8abb0789135f08b6f22033a3dd0506e5ac921634c938cc6f1f72416ebe76e4ec"
         },
         {
-          "name": "httpx_1.12.0_linux_arm64.zip",
-          "url": "https://github.com/projectdiscovery/httpx/releases/download/v1.12.0/httpx_1.12.0_linux_arm64.zip",
-          "sha256": "fd7b123c1dfbc3d69f19f524e4eebcd6ec06b9a6cbd56813c76f11645197331e"
+          "name": "httpx_1.13.0_linux_arm64.zip",
+          "url": "https://github.com/projectdiscovery/httpx/releases/download/v1.13.0/httpx_1.13.0_linux_arm64.zip",
+          "sha256": "57884c6a5d04d82eff35ee31a14996536f79ce9b7acccaa39a3d110ce8ab8b7d"
         }
       ],
       "artifact_note": "SHA-256 values identify release archives, not extracted binaries."
@@ -61,27 +61,27 @@
     {
       "name": "naabu",
       "repository": "projectdiscovery/naabu",
-      "version": "v2.7.0",
-      "commit": "041b70fd396e95b5ed2c19f879c18247078243bc",
+      "version": "v2.8.0",
+      "commit": "aab9daa290b5ffe992206c8ad0c9b99ffa5487bf",
       "license": "MIT",
-      "release_url": "https://github.com/projectdiscovery/naabu/releases/tag/v2.7.0",
-      "release_published_at": "2026-10-28T07:11:33Z",
-      "source_url": "https://github.com/projectdiscovery/naabu/tree/041b70fd396e95b5ed2c19f879c18247078243bc",
+      "release_url": "https://github.com/projectdiscovery/naabu/releases/tag/v2.8.0",
+      "release_published_at": "2026-12-02T07:40:54Z",
+      "source_url": "https://github.com/projectdiscovery/naabu/tree/aab9daa290b5ffe992206c8ad0c9b99ffa5487bf",
       "assets": [
         {
           "name": "naabu-checksums.txt",
-          "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.7.0/naabu-checksums.txt",
-          "sha256": "bfe63570cfcb0a67aad07c96bbcf0f73ca7cdbdcb0b1ef1f7d2c607945df0875"
+          "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.8.0/naabu-checksums.txt",
+          "sha256": "cf9dacaa3b2d768a99cd4dd59bbe73c47d3744f4705177af46aeff8be7ccfe7e"
         },
         {
-          "name": "naabu_2.7.0_linux_amd64.zip",
-          "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.7.0/naabu_2.7.0_linux_amd64.zip",
-          "sha256": "0cc77c0ca32d2f519ffbaa7665bb0e7c88c40753ab22f03551d453a1a823e9f0"
+          "name": "naabu_2.8.0_linux_amd64.zip",
+          "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.8.0/naabu_2.8.0_linux_amd64.zip",
+          "sha256": "6b93fd5d512fc571398cc1c3aae47afcd8573741a4cb9245ff6b30e88700b2e7"
         },
         {
-          "name": "naabu_2.7.0_linux_arm64.zip",
-          "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.7.0/naabu_2.7.0_linux_arm64.zip",
-          "sha256": "e88af9bbfd777e2ffab6f84696747ba74de98fafeda882c078d158a610dbd86e"
+          "name": "naabu_2.8.0_linux_arm64.zip",
+          "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.8.0/naabu_2.8.0_linux_arm64.zip",
+          "sha256": "855d3d383183ff9d8549f889cfb4c0530882942973d1dfa7a19d34c0345901dc"
         }
       ],
       "artifact_note": "SHA-256 values identify release archives, not extracted binaries."
@@ -89,27 +89,27 @@
     {
       "name": "katana",
       "repository": "projectdiscovery/katana",
-      "version": "v1.8.0",
-      "commit": "35267ac5c8ff1db9694a319d0eb466ed97b0969f",
+      "version": "v1.9.0",
+      "commit": "886ef331c50a312f4494e4835aa5acf3614986c4",
       "license": "MIT",
-      "release_url": "https://github.com/projectdiscovery/katana/releases/tag/v1.8.0",
-      "release_published_at": "2026-10-05T13:28:18Z",
-      "source_url": "https://github.com/projectdiscovery/katana/tree/35267ac5c8ff1db9694a319d0eb466ed97b0969f",
+      "release_url": "https://github.com/projectdiscovery/katana/releases/tag/v1.9.0",
+      "release_published_at": "2026-12-02T11:55:57Z",
+      "source_url": "https://github.com/projectdiscovery/katana/tree/886ef331c50a312f4494e4835aa5acf3614986c4",
       "assets": [
         {
-          "name": "katana-1.8.0-checksums.txt",
-          "url": "https://github.com/projectdiscovery/katana/releases/download/v1.8.0/katana-1.8.0-checksums.txt",
-          "sha256": "e937745b6dd4bd9c657b2f27399c1479e72b5ba3ca384a24ef4ed34e1d666a33"
+          "name": "katana-1.9.0-checksums.txt",
+          "url": "https://github.com/projectdiscovery/katana/releases/download/v1.9.0/katana-1.9.0-checksums.txt",
+          "sha256": "b264be84dacb787065f71792dd7225398aeada078b83e2558fec4e4385d981c1"
         },
         {
-          "name": "katana_1.8.0_linux_amd64.zip",
-          "url": "https://github.com/projectdiscovery/katana/releases/download/v1.8.0/katana_1.8.0_linux_amd64.zip",
-          "sha256": "cb027ae99d0757061b70c07a15c7a80f62c5a535ab52c4a329f80c4b0a7309d2"
+          "name": "katana_1.9.0_linux_amd64.zip",
+          "url": "https://github.com/projectdiscovery/katana/releases/download/v1.9.0/katana_1.9.0_linux_amd64.zip",
+          "sha256": "143281b738bfc745469447930529c085ac84122cf5c94ed25ed54542f1a8f59f"
         },
         {
-          "name": "katana_1.8.0_linux_arm64.zip",
-          "url": "https://github.com/projectdiscovery/katana/releases/download/v1.8.0/katana_1.8.0_linux_arm64.zip",
-          "sha256": "80e269210727a855511ffac8dfb01297b2344742acec71a35e8ba4a67a90f0f2"
+          "name": "katana_1.9.0_linux_arm64.zip",
+          "url": "https://github.com/projectdiscovery/katana/releases/download/v1.9.0/katana_1.9.0_linux_arm64.zip",
+          "sha256": "363fcda8823f246bab8a3ede695dd4432c22dfd2a5a958ce653e28e32e2e13db"
         }
       ],
       "artifact_note": "SHA-256 values identify release archives, not extracted binaries."
@@ -145,17 +145,17 @@
     {
       "name": "nuclei-templates",
       "repository": "projectdiscovery/nuclei-templates",
-      "version": "v10.5.2",
-      "commit": "5442582a875f96887bfe403c6de562de460897e7",
+      "version": "v10.5.4",
+      "commit": "e7a2f7f0267cc447568b0463bf398a85685e6793",
       "license": "MIT",
-      "release_url": "https://github.com/projectdiscovery/nuclei-templates/releases/tag/v10.5.2",
-      "release_published_at": "2026-11-12T05:28:27Z",
-      "source_url": "https://github.com/projectdiscovery/nuclei-templates/tree/5442582a875f96887bfe403c6de562de460897e7",
+      "release_url": "https://github.com/projectdiscovery/nuclei-templates/releases/tag/v10.5.4",
+      "release_published_at": "2026-12-04T11:04:21Z",
+      "source_url": "https://github.com/projectdiscovery/nuclei-templates/tree/e7a2f7f0267cc447568b0463bf398a85685e6793",
       "assets": [
         {
-          "name": "nuclei-templates-10.5.2_checksums.txt",
-          "url": "https://github.com/projectdiscovery/nuclei-templates/releases/download/v10.5.2/nuclei-templates-10.5.2_checksums.txt",
-          "sha256": "8f3ac30e7d10a21f47ee492183a842523b4f78a93d70a52e100afeb862f79579"
+          "name": "nuclei-templates-10.5.4_checksums.txt",
+          "url": "https://github.com/projectdiscovery/nuclei-templates/releases/download/v10.5.4/nuclei-templates-10.5.4_checksums.txt",
+          "sha256": "710ee9854491956899b260341f1329beb6f489cda530e953b65b4a265eaa5f53"
         }
       ],
       "artifact_note": "This release publishes a checksums file only; source content is pinned by Git commit, not by an unverified archive SHA-256."
