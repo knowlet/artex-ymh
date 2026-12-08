@@ -76,6 +76,7 @@ test("real Playwright discovery keeps both browser suites disjoint", () => {
   const reproduction = listedSpecs("playwright.config.ts");
   const advisory = listedSpecs("playwright.advisory.config.ts");
   assert.ok(reproduction.includes("findings-reproduction.spec.ts"));
+  assert.ok(reproduction.includes("responsive-layout.spec.ts"));
   assert.ok(!reproduction.includes("advisory-auto.spec.ts"));
   assert.deepEqual(advisory, ["advisory-auto.spec.ts"]);
 });
