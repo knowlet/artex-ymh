@@ -788,8 +788,8 @@ export default function FindingsPage() {
 
   // 平铺视图与资产视图右侧是同一张表 + 同一份分页,只是筛选条件不同。
   const flatListCard = (
-    <Card className="gap-0 py-0">
-      <CardContent className="px-0">
+    <Card className="min-w-0 gap-0 py-0">
+      <CardContent className="min-w-0 px-0">
         {flat.loading && !flat.loaded ? (
           <div className="flex min-h-36 items-center justify-center">
             <Spinner />
@@ -815,7 +815,7 @@ export default function FindingsPage() {
   );
 
   return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
+    <div className="@container/findings flex min-w-0 flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">发现</h1>
@@ -829,8 +829,8 @@ export default function FindingsPage() {
           </TabsList>
         </Tabs>
       </div>
-      <div className="flex flex-1 flex-col gap-4 md:gap-6">
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
+      <div className="flex min-w-0 flex-1 flex-col gap-4 md:gap-6">
+        <div className="grid grid-cols-2 gap-4 @[36rem]/findings:grid-cols-3 @[68rem]/findings:grid-cols-6">
           {statCards.map((stat) => {
             const StatIcon = stat.icon;
             return (
@@ -962,8 +962,8 @@ export default function FindingsPage() {
         {view === "flat" && flatListCard}
 
         {view === "asset" && (
-          <div className="grid min-h-0 items-start gap-4 lg:grid-cols-[20rem_minmax(0,1fr)] xl:grid-cols-[24rem_minmax(0,1fr)]">
-            <Card className="gap-0 py-3 lg:sticky lg:top-4">
+          <div className="grid min-h-0 min-w-0 grid-cols-1 items-start gap-4 @[60rem]/findings:grid-cols-[20rem_minmax(0,1fr)] @[76rem]/findings:grid-cols-[24rem_minmax(0,1fr)]">
+            <Card className="min-w-0 gap-0 py-3 @[60rem]/findings:sticky @[60rem]/findings:top-4">
               <CardContent className="flex flex-col px-3">
                 {assetTree.loading && !assetTree.loaded ? (
                   <div className="flex min-h-36 items-center justify-center">
@@ -1016,7 +1016,7 @@ export default function FindingsPage() {
         )}
 
         {view === "grouped" && (
-          <div className="flex flex-col gap-3">
+          <div className="flex min-w-0 flex-col gap-3">
             {groups.map((group) => {
               const key = findingGroupKey(group);
               const groupOpen = expandedGroups.has(key);
@@ -1029,7 +1029,7 @@ export default function FindingsPage() {
                 loading: false,
               };
               return (
-                <Card key={key} className="gap-0 py-0">
+                <Card key={key} className="min-w-0 gap-0 py-0">
                   <CardHeader className="px-4 py-3">
                     <div className="flex min-w-0 flex-wrap items-center gap-3">
                       <button
@@ -1086,7 +1086,7 @@ export default function FindingsPage() {
                     </div>
                   </CardHeader>
                   {groupOpen && (
-                    <CardContent className="px-0">
+                    <CardContent className="min-w-0 px-0">
                       {state.loading && !state.loaded ? (
                         <div className="flex min-h-36 items-center justify-center">
                           <Spinner />
