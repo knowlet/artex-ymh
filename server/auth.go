@@ -425,6 +425,14 @@ func clearRefreshCookie(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// writeCredentialJSON prevents browsers and intermediaries from retaining
+// issued authentication credentials, including deployments without Nginx.
+func writeCredentialJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	writeJSON(w, http.StatusOK, v)
+}
+
 // issueSession 登录/初始化成功后统一调用:签 access token(带当前版本)+
 // 下发 refresh cookie,响应体只含 access token。
 func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, kv authKV, ver int64) {
@@ -450,7 +458,7 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, kv authKV,
 		return
 	}
 	setRefreshCookie(w, r, rt)
-	writeJSON(w, 200, map[string]any{"token": access})
+	writeCredentialJSON(w, map[string]any{"token": access})
 }
 
 // ---------- SSE 一次性票据(内存存,60s 有效,用后即焚) ----------
@@ -503,7 +511,7 @@ func (s *Server) sseTicket(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "ticket 生成失败")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ticket": t})
+	writeCredentialJSON(w, map[string]any{"ticket": t})
 }
 
 // GET /api/auth/status — reports whether the admin password has been initialised.
@@ -654,7 +662,7 @@ func (s *Server) authRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setRefreshCookie(w, r, rt)
-	writeJSON(w, 200, map[string]any{"token": access})
+	writeCredentialJSON(w, map[string]any{"token": access})
 }
 
 // POST /api/auth/logout — 吊销当前 refresh token 并清 cookie。

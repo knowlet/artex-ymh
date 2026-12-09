@@ -174,3 +174,44 @@ func TestSecurityResetScriptSQLContract(t *testing.T) {
 		})
 	}
 }
+
+func TestSecurityIssuedCredentialsAreNotCached(t *testing.T) {
+	kv := newMemKV()
+	s := &Server{jwtKey: testJWTKey, authkv: kv}
+	assertNoStore := func(t *testing.T, w *httptest.ResponseRecorder) {
+		t.Helper()
+		res := w.Result()
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("credential issuance status = %d", res.StatusCode)
+		}
+		if got := res.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+		if got := res.Header.Get("Pragma"); got != "no-cache" {
+			t.Errorf("Pragma = %q, want no-cache", got)
+		}
+	}
+
+	t.Run("session", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		s.issueSession(w, httptest.NewRequest(http.MethodPost, "/api/auth/login", nil), kv, 0)
+		assertNoStore(t, w)
+	})
+	t.Run("refresh", func(t *testing.T) {
+		token, err := issueRefreshToken(kv, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/api/auth/refresh", nil)
+		r.AddCookie(cookieFor(token))
+		w := httptest.NewRecorder()
+		s.authRefresh(w, r)
+		assertNoStore(t, w)
+	})
+	t.Run("ticket", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		s.sseTicket(w, httptest.NewRequest(http.MethodPost, "/api/sse-ticket", nil))
+		assertNoStore(t, w)
+	})
+}
