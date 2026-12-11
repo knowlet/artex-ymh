@@ -27,20 +27,20 @@
       "license": "Apache-2.0",
       "tracking": "release",
       "role": "container-sbom-iac",
-      "ref": "v0.76.2",
-      "commit": "3f6334d223b52188324af3b9923b4249cd206652",
-      "source_url": "https://github.com/aquasecurity/trivy/tree/3f6334d223b52188324af3b9923b4249cd206652",
-      "released_at": "2026-11-05T12:50:25Z"
+      "ref": "v0.77.0",
+      "commit": "4443afacf0ed5869ea54462418ba06d9aaecdc0d",
+      "source_url": "https://github.com/aquasecurity/trivy/tree/4443afacf0ed5869ea54462418ba06d9aaecdc0d",
+      "released_at": "2026-12-01T10:54:41Z"
     },
     {
       "repository": "zaproxy/zaproxy",
       "license": "Apache-2.0",
       "tracking": "release",
       "role": "web-security-testing",
-      "ref": "v2.17.0",
-      "commit": "8a1bff313f4d183dba5aa154ecbe89ad751c9153",
-      "source_url": "https://github.com/zaproxy/zaproxy/tree/8a1bff313f4d183dba5aa154ecbe89ad751c9153",
-      "released_at": "2025-12-15T14:41:51Z"
+      "ref": "v2.17.1",
+      "commit": "4e3ddc14f423d433dccc6ebd81c474beb3f8078c",
+      "source_url": "https://github.com/zaproxy/zaproxy/tree/4e3ddc14f423d433dccc6ebd81c474beb3f8078c",
+      "released_at": "2026-11-29T16:02:47Z"
     },
     {
       "repository": "ffuf/ffuf",
