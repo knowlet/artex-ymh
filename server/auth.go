@@ -508,12 +508,17 @@ func (s *Server) sseTicket(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/auth/status — reports whether the admin password has been initialised.
 func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
+	kv := s.authSettings()
+	if kv == nil {
+		writeErr(w, http.StatusServiceUnavailable, "认证存储不可用")
 		return
 	}
-	hash, _, _ := pg.GetSetting(authPassKey)
-	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
+	hash, _, err := kv.GetSetting(authPassKey)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "读取密码状态失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"initialized": hash != ""})
 }
 
 // POST /api/auth/init — sets the password for the first time; rejected if already set.
