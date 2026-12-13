@@ -21,7 +21,7 @@ type RoEConfig struct {
 	// "off" | "warn" | "strict". 空/未知值按 warn(默认)。
 	Mode func() string
 	// Scope returns the task's registered scope rules; server 装配时从
-	// db task_scope 拉取。空列表 = 未登记范围 → Unknown → 放行。
+	// db task_scope 拉取。strict 模式要求外部交互前明确登记范围。
 	Scope func(taskID int64) []ScopeRule
 	// TaskIDOf extracts the task id from the hook ctx (server 注入
 	// agent.RunInfoFrom;guard 不反向依赖 agent 包)。nil → 0 → Unknown。
@@ -109,8 +109,8 @@ func (c RoEConfig) mode() string {
 // checkRoE is the PreToolUse RoE scope gate: extract interaction targets from
 // the tool call and compare them against the task's registered scope. Returns
 // stop=true with a hook.Result when the call is gated (strict ask / block).
-// Known in-scope targets and unregistered scopes pass through. Strict mode
-// requires approval for syntactically opaque destinations within a scoped task.
+// Known in-scope targets pass through. Strict mode denies external interactions
+// without registered scope and requires approval for opaque destinations within a scoped task.
 func (g *Guard) checkRoE(ctx context.Context, ev hook.Event, cmd string) (hook.Result, bool) {
 	g.mu.Lock()
 	cfg := g.roe
@@ -131,6 +131,9 @@ func (g *Guard) checkRoE(ctx context.Context, ev hook.Event, cmd string) (hook.R
 	}
 	rules := cfg.Scope(taskID)
 	hosts := roeHosts(ev.ToolName, ev.Input, cmd)
+	if mode == "strict" && len(rules) == 0 && (len(hosts) > 0 || unresolvedDestination(ev.ToolName, cmd, hosts)) {
+		return g.block(ev.ToolName, systemBlockMessage("RoE 授权范围检查:任务未登记授权范围，禁止外部交互；请联系管理员确认并登记授权范围"), ""), true
+	}
 	// Extraction is only a heuristic, not proof that a shell command has no destination.
 	if len(rules) > 0 && unresolvedDestination(ev.ToolName, cmd, hosts) {
 		reason := "RoE 授权范围检查: 无法静态确认此调用的全部目的地，需要人工审批"
@@ -160,7 +163,7 @@ func (g *Guard) checkRoE(ctx context.Context, ev hook.Event, cmd string) (hook.R
 		// 部分目标出了已登记范围、部分无规则可依 —— 按 Out 处理已有的违规即可。
 		log.Printf("[guard][roe] task %d 部分目标无范围规则可依: %v", taskID, hosts)
 	}
-	reason := roeMessage(out, cfg.Scope(taskID))
+	reason := roeMessage(out, rules)
 	if mode == "strict" {
 		return g.roeAsk(ctx, ev, reason)
 	}
@@ -190,7 +193,7 @@ func (g *Guard) roeAsk(ctx context.Context, ev hook.Event, reason string) (hook.
 }
 
 // roeMessage builds the human/agent-facing justification for an out-of-scope
-// verdict: 命中的 host、登记的范围规则、如何关闭/降级。
+// verdict: 命中的 host、登记的范围规则及人工确认提示。
 func roeMessage(out []string, rules []ScopeRule) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "RoE 授权范围检查:目标 %s 不在本任务已登记范围内", strings.Join(out, ", "))
@@ -201,7 +204,7 @@ func roeMessage(out []string, rules []ScopeRule) string {
 		}
 		fmt.Fprintf(&sb, "（登记范围: %s）", strings.Join(parts, ", "))
 	}
-	sb.WriteString("。如需放行:把目标加入任务范围(add_task_scope),或在系统设置把 roe_enforcement 改为 warn(仅告警)/off(关闭)。")
+	sb.WriteString("。请联系管理员核实书面授权与任务范围。")
 	return sb.String()
 }
 
@@ -226,7 +229,7 @@ func roeHosts(toolName string, input []byte, cmd string) []string {
 
 // unresolvedDestination deliberately favors approval for opaque execution. This
 // is a bounded syntax guard, NOT a sandbox, DNS policy, or network egress boundary.
-// Warn/off modes and tasks without a registered scope retain their semantics.
+// Warn/off modes retain their semantics.
 func unresolvedDestination(tool, cmd string, hosts []string) bool {
 	if tool == "WebFetch" {
 		return len(hosts) == 0
