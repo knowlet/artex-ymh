@@ -8,7 +8,7 @@ import (
 )
 
 // RoE 集成测试(无 interceptor 的可测部分):strict+Out 无审批通道 → 硬拦;
-// warn → 放行但写审计;In / Unknown / off / 无目标 / 无 taskID → 放行。
+// warn → 放行但写审计;strict 无登记范围时禁止外部交互。
 
 func roeGuard(mode string, rules []ScopeRule) *Guard {
 	g := New()
@@ -33,8 +33,11 @@ func TestRoEStrictBlocksOutOfScope(t *testing.T) {
 	if !blocked {
 		t.Fatal("strict 模式下范围外目标应被拦截")
 	}
-	if !strings.Contains(msg, "evil.com") || !strings.Contains(msg, "roe_enforcement") {
-		t.Errorf("拦截消息应写明 host 与关闭/降级方式, got: %s", msg)
+	if !strings.Contains(msg, "evil.com") || !strings.Contains(msg, "管理员") {
+		t.Errorf("拦截消息应写明 host 与人工确认方式, got: %s", msg)
+	}
+	if strings.Contains(msg, "roe_enforcement") {
+		t.Errorf("拦截消息不应建议关闭安全控制, got: %s", msg)
 	}
 }
 
@@ -52,11 +55,24 @@ func TestRoEStrictAllowsInScope(t *testing.T) {
 	}
 }
 
-func TestRoEUnknownScopeAllows(t *testing.T) {
-	// 未登记范围(空规则)→ Unknown → 放行,保持现状语义。
+func TestRoEStrictUnknownScopeBlocksExternal(t *testing.T) {
 	g := roeGuard("strict", nil)
-	if blocked, _ := bashBlocked(t, g, `curl https://anything.com/`); blocked {
-		t.Error("未登记范围不应拦截")
+	if blocked, _ := bashBlocked(t, g, "curl https://example.invalid/"); !blocked {
+		t.Error("strict 模式未登记范围时应阻止外部交互")
+	}
+	input, _ := json.Marshal(map[string]string{"url": "https://example.invalid/"})
+	if blocked, _, _ := g.Hooks().PreToolUse(context.Background(), "WebFetch", input); !blocked {
+		t.Error("strict 模式未登记范围时应阻止 WebFetch")
+	}
+	if blocked, _ := bashBlocked(t, g, "pwd"); blocked {
+		t.Error("本地无目标操作应保留")
+	}
+}
+
+func TestRoEWarnUnknownScopeRetainsCompatibility(t *testing.T) {
+	g := roeGuard("warn", nil)
+	if blocked, _ := bashBlocked(t, g, "curl https://example.invalid/"); blocked {
+		t.Error("warn 模式保持原有兼容性")
 	}
 }
 
