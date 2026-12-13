@@ -191,16 +191,14 @@ func signJWT(key []byte, ver int64) (string, error) {
 	}).SignedString(key)
 }
 
-// parseAccessToken validates signature (HMAC alg whitelist), expiry, and
-// returns the claims. Version checking is the caller's job (needs the store).
+// parseAccessToken enforces the algorithm and required claims used by signJWT.
+// Version checking is the caller's job (needs the store).
 func parseAccessToken(tokenStr string, key []byte) (*authClaims, error) {
 	claims := &authClaims{}
 	if _, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
-		}
 		return key, nil
-	}); err != nil {
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(), jwt.WithSubject("ARTEX")); err != nil {
 		return nil, err
 	}
 	return claims, nil
