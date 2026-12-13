@@ -9,10 +9,10 @@ import (
 
 func TestAuthStatusFailsClosed(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		configure func(*memKV)
-		noStore bool
-		wantStatus int
+		name            string
+		configure       func(*memKV)
+		noStore         bool
+		wantStatus      int
 		wantInitialized bool
 	}{
 		{name: "uninitialized", wantStatus: http.StatusOK},
