@@ -20,10 +20,10 @@ func TestAccessTokenIssuanceContract(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name string
-		method jwt.SigningMethod
+		name    string
+		method  jwt.SigningMethod
 		subject string
-		exp *jwt.NumericDate
+		exp     *jwt.NumericDate
 	}{
 		{"different algorithm", jwt.SigningMethodHS384, "ARTEX", jwt.NewNumericDate(now.Add(time.Hour))},
 		{"missing expiration", jwt.SigningMethodHS256, "ARTEX", nil},
@@ -35,9 +35,9 @@ func TestAccessTokenIssuanceContract(t *testing.T) {
 			token, err := jwt.NewWithClaims(tc.method, authClaims{
 				Ver: 1,
 				RegisteredClaims: jwt.RegisteredClaims{
-					Subject: tc.subject,
+					Subject:   tc.subject,
 					ExpiresAt: tc.exp,
-					IssuedAt: jwt.NewNumericDate(now),
+					IssuedAt:  jwt.NewNumericDate(now),
 				},
 			}).SignedString(key)
 			if err != nil {
