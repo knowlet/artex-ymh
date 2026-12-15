@@ -17,3 +17,14 @@ Reference: https://github.com/markmini1234/ARTEX-Ultra/blob/main/docs/security-e
 ## Tests
 
 Run `go test -race ./approvalreview`. The focused tests use synthetic metadata and require no models, network, target systems or PostgreSQL.
+
+## Offline integrity verification
+
+The independently implemented integrity helpers in `approvalreview/integrity.go` draw on Ultra's audit hash chains and Ed25519 release signatures. They deliberately do not load policy, execute actions or create signing keys.
+
+- Audit records use SHA-256 over the ASCII domain prefix `artex-review-audit-record-v1` plus NUL, followed by the 32-byte stream digest, 8-byte big-endian sequence, 32-byte predecessor digest and 32-byte payload digest. The first predecessor is all zeroes.
+- The signed checkpoint uses the ASCII prefix `artex-review-audit-checkpoint-v1` plus NUL, followed by the stream digest, 8-byte big-endian record count and 32-byte head digest. Verification rejects missing, reordered, duplicated, modified or incorrectly linked records against the independently trusted checkpoint.
+- The policy manifest signs the ASCII prefix `artex-review-policy-manifest-v1` plus NUL, followed by the 32-byte security-domain digest, 8-byte big-endian revision and SHA-256 of the exact document bytes. Verification requires a pinned Ed25519 public key, expected domain and trusted minimum revision.
+- This is a new format, not binary-compatible with ARTEX-Ultra. The trusted checkpoint and minimum revision must live outside the untrusted export, with appropriate rollback protection. The caller must verify exported redacted payload bytes against their digests. The helpers do not create persistent audit storage, rotate keys, or verify policy semantics. No runtime enforcement is implied.
+
+Design references: [Ultra audit hashing](https://github.com/markmini1234/ARTEX-Ultra/blob/main/security/audit/hash.go), [Ultra release signing](https://github.com/markmini1234/ARTEX-Ultra/blob/main/security/release/sign.go). Both repositories declare AGPL-3.0 licenses; the integrity helper is a separate implementation, not copied upstream source.
