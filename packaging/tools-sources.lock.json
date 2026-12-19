@@ -36,22 +36,22 @@
       ]
     },
     "naabu": {
-      "version": "v2.7.0",
-      "upstream": "https://github.com/projectdiscovery/naabu/tree/041b70fd396e95b5ed2c19f879c18247078243bc",
+      "version": "v2.8.0",
+      "upstream": "https://github.com/projectdiscovery/naabu/tree/aab9daa290b5ffe992206c8ad0c9b99ffa5487bf",
       "license_files": [
         "licenses/naabu/LICENSE.md"
       ]
     },
     "httpx": {
-      "version": "v1.12.0",
-      "upstream": "https://github.com/projectdiscovery/httpx/tree/4b6a9a9d476f94a4f3a630f37051f5671ecfb1f8",
+      "version": "v1.13.1",
+      "upstream": "https://github.com/projectdiscovery/httpx/tree/ac49362e697d1fee1da9f800d5506ff9b4ce159b",
       "license_files": [
         "licenses/httpx/LICENSE.md"
       ]
     },
     "katana": {
-      "version": "v1.8.0",
-      "upstream": "https://github.com/projectdiscovery/katana/tree/35267ac5c8ff1db9694a319d0eb466ed97b0969f",
+      "version": "v1.9.0",
+      "upstream": "https://github.com/projectdiscovery/katana/tree/886ef331c50a312f4494e4835aa5acf3614986c4",
       "license_files": [
         "licenses/katana/LICENSE.md"
       ]
@@ -243,7 +243,7 @@
       ]
     },
     {
-      "url": "https://raw.githubusercontent.com/projectdiscovery/naabu/041b70fd396e95b5ed2c19f879c18247078243bc/LICENSE.md",
+      "url": "https://raw.githubusercontent.com/projectdiscovery/naabu/aab9daa290b5ffe992206c8ad0c9b99ffa5487bf/LICENSE.md",
       "format": "raw",
       "git_blob_sha1": "b22968b6c36eb06b1dbd058aac75cac6143910f8",
       "files": [
@@ -255,9 +255,9 @@
       ]
     },
     {
-      "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.7.0/naabu_2.7.0_linux_amd64.zip",
+      "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.8.0/naabu_2.8.0_linux_amd64.zip",
       "format": "zip",
-      "sha256": "0cc77c0ca32d2f519ffbaa7665bb0e7c88c40753ab22f03551d453a1a823e9f0",
+      "sha256": "6b93fd5d512fc571398cc1c3aae47afcd8573741a4cb9245ff6b30e88700b2e7",
       "files": [
         {
           "path": "naabu",
@@ -268,7 +268,7 @@
       ]
     },
     {
-      "url": "https://raw.githubusercontent.com/projectdiscovery/httpx/4b6a9a9d476f94a4f3a630f37051f5671ecfb1f8/LICENSE.md",
+      "url": "https://raw.githubusercontent.com/projectdiscovery/httpx/ac49362e697d1fee1da9f800d5506ff9b4ce159b/LICENSE.md",
       "format": "raw",
       "git_blob_sha1": "b22968b6c36eb06b1dbd058aac75cac6143910f8",
       "files": [
@@ -280,9 +280,9 @@
       ]
     },
     {
-      "url": "https://github.com/projectdiscovery/httpx/releases/download/v1.12.0/httpx_1.12.0_linux_amd64.zip",
+      "url": "https://github.com/projectdiscovery/httpx/releases/download/v1.13.1/httpx_1.13.1_linux_amd64.zip",
       "format": "zip",
-      "sha256": "9d8439e8b6c9aa7d1e2314817a392e00d5178da3af5652f7475f88868f418f76",
+      "sha256": "04c90929d8b20afec1ba859036beb86277cefa91e48adeff770137c9b37a9866",
       "files": [
         {
           "path": "httpx",
@@ -293,7 +293,7 @@
       ]
     },
     {
-      "url": "https://raw.githubusercontent.com/projectdiscovery/katana/35267ac5c8ff1db9694a319d0eb466ed97b0969f/LICENSE.md",
+      "url": "https://raw.githubusercontent.com/projectdiscovery/katana/886ef331c50a312f4494e4835aa5acf3614986c4/LICENSE.md",
       "format": "raw",
       "git_blob_sha1": "3b864fa731978d161aea04f6df0ea74f8b8e6fee",
       "files": [
@@ -305,9 +305,9 @@
       ]
     },
     {
-      "url": "https://github.com/projectdiscovery/katana/releases/download/v1.8.0/katana_1.8.0_linux_amd64.zip",
+      "url": "https://github.com/projectdiscovery/katana/releases/download/v1.9.0/katana_1.9.0_linux_amd64.zip",
       "format": "zip",
-      "sha256": "cb027ae99d0757061b70c07a15c7a80f62c5a535ab52c4a329f80c4b0a7309d2",
+      "sha256": "143281b738bfc745469447930529c085ac84122cf5c94ed25ed54542f1a8f59f",
       "files": [
         {
           "path": "katana",
