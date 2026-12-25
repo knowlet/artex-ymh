@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/selfupdate"
 )
 
@@ -90,7 +91,7 @@ func TestDockerOTAGateSerializesAdmission(t *testing.T) {
 	if gate.enter() {
 		t.Fatal("ambiguous submission reopened admission")
 	}
-	gate.reconcile(false)
+	gate.reconcile(false, gate.statusGeneration())
 	if !gate.enter() {
 		t.Fatal("confirmed idle updater did not release transient barrier")
 	}
@@ -127,7 +128,7 @@ func TestDockerOTAMarkerSurvivesRestartAndFailsClosed(t *testing.T) {
 	if newProcess.enter() || newProcess.begin(nil) == nil {
 		t.Fatal("new process ignored persistent maintenance")
 	}
-	newProcess.reconcile(false)
+	newProcess.reconcile(false, newProcess.statusGeneration())
 	if !newProcess.blocked() {
 		t.Fatal("status response overrode updater-owned marker")
 	}
@@ -401,5 +402,90 @@ func TestDockerOTAUnixClientConnectsOnlyToConfiguredSocket(t *testing.T) {
 	data, status, err := d.call(context.Background(), http.MethodGet, "/v1/status", nil)
 	if err != nil || status != http.StatusOK || !strings.Contains(string(data), `"idle"`) {
 		t.Fatalf("Unix client failed: %d %s %v", status, data, err)
+	}
+}
+
+func TestDockerOTAStaleIdleCannotReleaseSubmission(t *testing.T) {
+	gate := &dockerOTAGate{stateDir: t.TempDir()}
+	before := gate.statusGeneration()
+	if err := gate.begin(nil); err != nil {
+		t.Fatal(err)
+	}
+	during := gate.statusGeneration()
+	gate.submissionFinished(true)
+	for _, generation := range []uint64{before, during} {
+		gate.reconcile(false, generation)
+		if !gate.blocked() {
+			t.Fatal("old idle poll reopened admission")
+		}
+	}
+	gate.reconcile(false, gate.statusGeneration())
+	if gate.blocked() {
+		t.Fatal("fresh idle response did not release admission")
+	}
+}
+
+func TestDockerOTAEventCheckpointStopsAtMaintenance(t *testing.T) {
+	s := otaFixture(t, nil)
+	gate := s.otaGate()
+	if !gate.enter() {
+		t.Fatal("scheduler step rejected")
+	}
+	defer gate.leave()
+	sc := &Scheduler{s: s}
+	events := []db.TaskEvent{{NodeID: 4}, {NodeID: 7}, {NodeID: 9}}
+	var cursor int64
+	for event := range sc.admittedEvents(events) {
+		cursor = event.NodeID
+		otaMark(t, gate)
+	}
+	if cursor != 4 {
+		t.Fatalf("cursor crossed first rejected event: %d", cursor)
+	}
+	// A rejected interval must not touch the backing store.
+	sc.fireIntervals([]*db.AgentTrigger{{IntervalSec: 1}})
+	if err := os.Remove(filepath.Join(gate.stateDir, "maintenance.json")); err != nil {
+		t.Fatal(err)
+	}
+	for event := range sc.admittedEvents(events[1:]) {
+		cursor = event.NodeID
+	}
+	if cursor != 9 {
+		t.Fatalf("deferred events not admitted after maintenance: %d", cursor)
+	}
+}
+
+func TestDockerOTASettlementReentry(t *testing.T) {
+	gate := &dockerOTAGate{stateDir: t.TempDir()}
+	e := NewEngine(nil)
+	e.otaGate = gate
+	if !gate.enter() {
+		t.Fatal("outer settlement rejected")
+	}
+	defer gate.leave()
+	otaMark(t, gate)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan bool, 1)
+	go func() { done <- e.beginSettlementOperation(ctx, "1") }()
+	select {
+	case <-done:
+		t.Fatal("settlement did not wait for maintenance")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if e.inflightCount("1") != 0 {
+		t.Fatal("registered task work during maintenance")
+	}
+	if err := os.Remove(filepath.Join(gate.stateDir, "maintenance.json")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("settlement abandoned after maintenance")
+		}
+		e.decInflight("1")
+	case <-ctx.Done():
+		t.Fatal("settlement never resumed")
 	}
 }

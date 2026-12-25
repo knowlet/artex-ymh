@@ -44,6 +44,7 @@ export function DockerOTACard() {
   const [submitting, setSubmitting] = React.useState(false);
   const [now, setNow] = React.useState(Date.now());
   const request = React.useRef(0);
+  const statusSequence = React.useRef(0);
   const observed = React.useRef<string | null>(null);
   const mounted = React.useRef<boolean>(true);
   const selectedChannel = React.useRef(channel);
@@ -62,10 +63,11 @@ export function DockerOTACard() {
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController;
     const poll = async () => {
+      const sequence = ++statusSequence.current;
       controller = new AbortController();
       try {
         const result = await dockerOTA.status(controller.signal);
-        if (stopped) return;
+        if (stopped || sequence !== statusSequence.current) return;
         setStatus(result);
         setError(null);
         const identity = `${result.job_id ?? ""}:${result.state}`;
@@ -83,12 +85,13 @@ export function DockerOTACard() {
         }
         observed.current = identity;
       } catch (cause) {
-        if (stopped) return;
+        if (stopped || sequence !== statusSequence.current) return;
         setError(cause instanceof Error ? cause.message : "無法讀取 Docker 更新狀態");
-      }
-      if (!stopped) {
-        setNow(Date.now());
-        timer = setTimeout(poll, 3000);
+      } finally {
+        if (!stopped) {
+          setNow(Date.now());
+          timer = setTimeout(poll, 3000);
+        }
       }
     };
     void poll();
@@ -139,7 +142,10 @@ export function DockerOTACard() {
       else if (plan) next = await dockerOTA.apply(plan.plan_id);
       else return;
       if (!mounted.current) return;
+      // Discard any poll started before the host accepted this job.
+      statusSequence.current++;
       setStatus(next);
+      setError(null);
       setPlan(null);
       toast.message("已提交更新工作，重新連線後會繼續顯示進度");
     } catch (cause) {

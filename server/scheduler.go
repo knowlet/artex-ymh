@@ -127,12 +127,27 @@ func (sc *Scheduler) step() {
 	if len(triggers) == 0 {
 		return
 	}
+	// Each event is admitted as one unit under this step's in-flight
+	// reservation. A host marker stops the next event, never half of a
+	// fan-out. Only the accepted prefix is checkpointed for the next tick.
 	sc.fireIntervals(triggers)
 	sc.fireFindings(triggers)
 	sc.fireGoals(triggers)
 	sc.fireTaskTimeouts(triggers)
 	sc.fireToolCalls(triggers)
 	sc.fireTaskCreates(triggers)
+}
+
+// The queries in db/triggers.go return events in ascending ID order. Stop
+// at the first deferred event so a later ID cannot move the cursor past it.
+func (sc *Scheduler) admittedEvents(events []db.TaskEvent) func(func(db.TaskEvent) bool) {
+	return func(yield func(db.TaskEvent) bool) {
+		for _, event := range events {
+			if sc.s.otaGate().blocked() || !yield(event) {
+				return
+			}
+		}
+	}
 }
 
 // fireIntervals fires triggers whose interval has elapsed since last_fire.
@@ -146,9 +161,13 @@ func (sc *Scheduler) fireIntervals(triggers []*db.AgentTrigger) {
 		if !due {
 			continue
 		}
-		_ = sc.pg.TouchTriggerFire(tr.ID)
+		if sc.s.otaGate().blocked() {
+			return
+		}
 		ctx := "\n\n【本次为定时触发】" + now.Format(" 2006-01-02 15:04:05 MST")
-		sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("定时触发 · %s", now.Format("15:04")), tr.IntervalMessage+ctx, 0, false, "", "")
+		if sc.s.enqueueAdmittedTrigger(tr.AgentKey, fmt.Sprintf("定时触发 · %s", now.Format("15:04")), tr.IntervalMessage+ctx, 0, false, "", "") {
+			_ = sc.pg.TouchTriggerFire(tr.ID)
+		}
 	}
 }
 
@@ -170,7 +189,7 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 	// finding fires only for triggers live at the moment it appears. Otherwise a
 	// trigger enabled later would replay the entire historical backlog at once.
 	maxID := last
-	for _, e := range events {
+	for e := range sc.admittedEvents(events) {
 		if e.NodeID > maxID {
 			maxID = e.NodeID
 		}
@@ -187,7 +206,7 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 				sc.s.dispatchFindingVerify(e)
 				continue
 			}
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("finding 触发 · task#%d", e.TaskID), tr.FindingMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			sc.s.enqueueAdmittedTrigger(tr.AgentKey, fmt.Sprintf("finding 触发 · task#%d", e.TaskID), tr.FindingMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
@@ -209,7 +228,7 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 	// on_goal_met trigger later doesn't replay every already-met goal.
 	fired := sc.firedGoalSet()
 	changed := false
-	for _, e := range events {
+	for e := range sc.admittedEvents(events) {
 		if fired[e.NodeID] {
 			continue
 		}
@@ -220,7 +239,7 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 		}
 		msgCtx := fmt.Sprintf("\n\n【本次由任务完成目标触发】\n达成目标: %s", e.Summary)
 		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("目标触发 · task#%d", e.TaskID), tr.GoalMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			sc.s.enqueueAdmittedTrigger(tr.AgentKey, fmt.Sprintf("目标触发 · task#%d", e.TaskID), tr.GoalMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
 	if changed {
@@ -244,7 +263,7 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
 	maxID := last
-	for _, e := range events {
+	for e := range sc.admittedEvents(events) {
 		if e.NodeID > maxID {
 			maxID = e.NodeID
 		}
@@ -253,7 +272,7 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 		}
 		msgCtx := "\n\n【本次由任务超时触发】"
 		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("超时触发 · task#%d", e.TaskID), tr.TaskTimeoutMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			sc.s.enqueueAdmittedTrigger(tr.AgentKey, fmt.Sprintf("超时触发 · task#%d", e.TaskID), tr.TaskTimeoutMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
@@ -275,7 +294,7 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
 	maxID := last
-	for _, e := range events {
+	for e := range sc.admittedEvents(events) {
 		if e.NodeID > maxID {
 			maxID = e.NodeID
 		}
@@ -284,7 +303,7 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 		}
 		msgCtx := "\n\n【本次由任务创建触发】"
 		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("任务创建触发 · task#%d", e.TaskID), tr.TaskCreateMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			sc.s.enqueueAdmittedTrigger(tr.AgentKey, fmt.Sprintf("任务创建触发 · task#%d", e.TaskID), tr.TaskCreateMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastTaskCreate, strconv.FormatInt(maxID, 10))
@@ -307,7 +326,7 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
 	maxID := last
-	for _, e := range events {
+	for e := range sc.admittedEvents(events) {
 		if e.NodeID > maxID {
 			maxID = e.NodeID
 		}
@@ -329,7 +348,7 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			if !containsFold(tr.ToolNames, e.Tool) {
 				continue
 			}
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("工具触发 · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			sc.s.enqueueAdmittedTrigger(tr.AgentKey, fmt.Sprintf("工具触发 · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))

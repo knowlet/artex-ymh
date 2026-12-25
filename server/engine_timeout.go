@@ -229,6 +229,21 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	}
 }
 
+// An externally written marker can appear after the coordinator entered the
+// gate. Keep waiting in that coordinator, without starting work or repeating
+// an already completed final round. Deletion and shutdown still take priority.
+func (e *Engine) beginSettlementOperation(ctx context.Context, taskID string) bool {
+	for ctx.Err() == nil && !e.IsDeleting(taskID) {
+		if e.beginTaskOperation(taskID) {
+			return true
+		}
+		if e.IsDeleting(taskID) || sleepCtx(ctx, time.Second) {
+			return false
+		}
+	}
+	return false
+}
+
 // settleTask runs the ordered settle sequence once (§4 steps ①–⑥).
 func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	// A paused task's wall-clock deadline can expire during an update. Wait
@@ -261,7 +276,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 
 	// ⑤ 终局一轮 planner(任务超时词,最后目标判定,不产新意图)。
 	met := e.runFinalPlannerRound(ctx, t)
-	if !e.beginTaskOperation(t.ID) {
+	if !e.beginSettlementOperation(ctx, t.ID) {
 		return
 	}
 	defer e.decInflight(t.ID)
@@ -313,7 +328,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	}
 	// 独立 ctx(不挂 execCancel,避免 pause/硬 cancel 打断这最后一轮),带 Final 注入任务超时词。
 	fctx := e.clockCtx(ctx, t, true)
-	if !e.beginTaskOperation(t.ID) {
+	if !e.beginSettlementOperation(ctx, t.ID) {
 		return false
 	}
 	defer e.decInflight(t.ID)

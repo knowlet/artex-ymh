@@ -655,8 +655,13 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 		return
 	}
 	defer gate.leave()
+	s.enqueueAdmittedTrigger(agentKey, title, message, taskID, mergeable, taskDesc, taskGoal)
+}
+
+// The caller holds an OTA admission for this event and all its recipients.
+func (s *Server) enqueueAdmittedTrigger(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) bool {
 	if s.m.pg == nil || s.chatAgentRef() == nil {
-		return
+		return false
 	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
 	s.queueMu.Lock()
@@ -664,6 +669,7 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
 	s.pumpLocked(agentKey)
 	s.queueMu.Unlock()
+	return true
 }
 
 // pumpLocked launches queued fires for one agent up to its concurrency limit, then
