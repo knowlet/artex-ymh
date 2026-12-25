@@ -39,6 +39,7 @@ type dockerOTAGate struct {
 	pending    bool
 	submitting bool
 	inflight   int
+	generation uint64
 }
 
 func (g *dockerOTAGate) marker() (bool, error) {
@@ -105,6 +106,7 @@ func (g *dockerOTAGate) begin(idle func() error) error {
 			return err
 		}
 	}
+	g.generation++
 	g.pending, g.submitting = true, true
 	return nil
 }
@@ -112,6 +114,7 @@ func (g *dockerOTAGate) begin(idle func() error) error {
 func (g *dockerOTAGate) submissionFinished(uncertain bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.generation++
 	g.submitting = false
 	// An ambiguous network failure must not reopen task admission. A later
 	// status response can release this transient barrier after reconciliation.
@@ -120,11 +123,19 @@ func (g *dockerOTAGate) submissionFinished(uncertain bool) {
 	}
 }
 
-func (g *dockerOTAGate) reconcile(active bool) {
+// Both edges of submission invalidate older polls. Even a poll started
+// while submitting may have observed idle before the host read the request.
+func (g *dockerOTAGate) statusGeneration() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.generation
+}
+
+func (g *dockerOTAGate) reconcile(active bool, generation uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	marked, err := g.marker()
-	if !active && !marked && err == nil && !g.submitting {
+	if generation == g.generation && !active && !marked && err == nil && !g.submitting {
 		g.pending = false
 	}
 }
@@ -233,6 +244,7 @@ func (s *Server) dockerOTAStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "active": false, "state": "idle", "message": "尚未設定 Docker OTA 更新服務"})
 		return
 	}
+	generation := s.dockerOTA.gate.statusGeneration()
 	data, status, err := s.dockerOTA.call(r.Context(), http.MethodGet, "/v1/status", nil)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
@@ -243,7 +255,7 @@ func (s *Server) dockerOTAStatus(w http.ResponseWriter, r *http.Request) {
 		State  string `json:"state"`
 	}
 	if status == http.StatusOK && json.Unmarshal(data, &snapshot) == nil && snapshot.Active != nil && snapshot.State != "recovery_required" {
-		s.dockerOTA.gate.reconcile(*snapshot.Active)
+		s.dockerOTA.gate.reconcile(*snapshot.Active, generation)
 	}
 	writeDockerOTA(w, data, status)
 }
