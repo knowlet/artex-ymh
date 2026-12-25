@@ -69,7 +69,9 @@ class RecoveryBackend(ReadOnlyBackend):
         super().__init__(config)
         self.fail = None
 
-    def preflight(self):
+    def preflight(self, *, require_backup_space=True):
+        if require_backup_space:
+            raise AssertionError("recovery requested a backup reserve")
         self.calls.append(("preflight",))
         self.assert_closed()
         overlay = ota.read_json(self.config.state_dir / "active-image.json")
@@ -134,7 +136,7 @@ class RuntimePreservationTests(HostTestCase):
         self.assertEqual(first, second)
         shutil.rmtree(self.config.state_dir / "first")
         shutil.rmtree(self.config.state_dir / "second")
-        for mount, contents in zip(first, (JWT, GATE)):
+        for mount, contents in zip(first, (JWT, GATE), strict=True):
             source = Path(mount["source"])
             self.assertEqual(source.parent, self.config.state_dir / "retained")
             self.assertEqual(source.name, hashlib.sha256(contents).hexdigest())
@@ -197,6 +199,13 @@ class RuntimePreservationTests(HostTestCase):
                     self.retain(name)
         self.assertFalse((self.config.state_dir / "retained").exists())
         self.assertEqual(outside.read_bytes(), JWT)
+
+    def test_failed_sync_does_not_publish_partial_key(self):
+        with mock.patch.object(ota.os, "fsync", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.retain("interrupted")
+        self.assertFalse((self.config.state_dir / "retained" / hashlib.sha256(JWT).hexdigest()).exists())
+        self.assertTrue(self.retain("retry"))
 
     def test_corrupted_content_addressed_file_is_not_overwritten(self):
         private = self.directory("retained")

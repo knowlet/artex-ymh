@@ -117,6 +117,66 @@ class EngineTests(unittest.TestCase):
             time.sleep(0.005)
         self.assertFalse(self.updater.status().get("active"), "worker did not finish")
 
+    def test_submission_failure_restores_idle_journal(self):
+        for target in ("save", "start"):
+            plan = self.updater.check("main")
+            before = ota.read_json(self.updater.path)
+            obj = self.updater if target == "save" else threading.Thread
+            with mock.patch.object(obj, target, side_effect=OSError("injected")):
+                with self.assertRaises(OSError):
+                    self.updater.submit(plan["plan_id"])
+            self.assertEqual(self.updater.state, before)
+            self.assertEqual(ota.read_json(self.updater.path), before)
+            self.assertFalse(self.config.marker.exists())
+
+    def test_failed_cleanup_requires_recovery(self):
+        plan = self.updater.check("main")
+        with mock.patch.object(threading.Thread, "start", side_effect=OSError()), \
+                mock.patch.object(Path, "unlink", side_effect=OSError()):
+            with self.assertRaises(OSError):
+                self.updater.submit(plan["plan_id"])
+        self.assertEqual(self.updater.status()["state"], "recovery_required")
+        self.assertFalse(self.updater.status()["active"])
+        self.assertTrue(self.config.marker.exists())
+
+    def test_journal_failure_does_not_publish_success_or_lose_rollback_history(self):
+        prior = {"image": "earlier", "schema": SCHEMA}
+        self.updater.state.update(previous=prior, previous_image="earlier", current_revision="old")
+        save = self.updater.save
+        failed = []
+        def inject():
+            if self.updater.state["state"] == "completed" and not failed:
+                failed.append(True)
+                raise OSError("terminal write")
+            save()
+        transition = self.updater.transition
+        observations = []
+        def observe(*args):
+            if failed:
+                observations.append((self.updater.status()["active"], self.config.marker.exists()))
+            transition(*args)
+        with mock.patch.object(self.updater, "save", inject), mock.patch.object(self.updater, "transition", observe):
+            result = self.apply()
+        self.assertEqual(observations, [(True, True)])
+        self.assertEqual(result["state"], "rolled_back")
+        self.assertEqual([h["state"] for h in result["history"]], ["rolled_back"])
+        self.assertEqual(result["current_image"], OLD)
+        self.assertEqual(result["current_revision"], "old")
+        self.assertEqual(ota.read_json(self.updater.path)["previous"], prior)
+        self.assertEqual(result["previous_image"], "earlier")
+
+    def test_failed_candidate_progress_restores_original_metadata(self):
+        save = self.updater.save
+        def inject():
+            if self.updater.state.get("current_image") == NEW:
+                raise OSError("candidate write")
+            save()
+        with mock.patch.object(self.updater, "save", inject):
+            result = self.apply()
+        self.assertEqual(result["state"], "rolled_back")
+        self.assertEqual(result["current_image"], OLD)
+        self.assertFalse(result["rollback_available"])
+
     def test_update_backup_before_start_and_release_after_health(self):
         status = self.apply()
         self.assertEqual(status["state"], "completed")
@@ -268,6 +328,19 @@ class BoundaryTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.config = ota.Config(root, "test", [root / "compose.yml"], root / "state", root / "api.sock")
+
+    def test_desired_replica_count_checked_before_config_hash(self):
+        backend = ota.DockerBackend(self.config)
+        backend.service = mock.Mock(return_value={"State": {"Running": True},
+            "Config": {"WorkingDir": "/app", "Entrypoint": ["/app/start.sh"]}})
+        backend.docker = mock.Mock(return_value=b'{"OSType":"linux","Architecture":"amd64"}')
+        for index, service in enumerate(({"scale": 2}, {"deploy": {"replicas": 0}}, {"scale": 1, "deploy": {"replicas": 2}},
+                        {}, {"scale": 1}, {"deploy": {"replicas": 1}})):
+            with self.subTest(service=service):
+                backend.compose = mock.Mock(side_effect=[json.dumps({"services": {"artex": service}}), b""])
+                error = "replica" if index < 3 else "differs from Compose"
+                with self.assertRaisesRegex(ota.OTAError, error):
+                    backend.preflight()
 
     def test_registry_resolves_channel_once_then_reads_pinned_child(self):
         calls = []

@@ -57,16 +57,23 @@ def canonical(value):
 
 
 def atomic_json(path: Path, value, mode=0o600):
+    atomic_bytes(path, canonical(value) + b"\n", mode)
+
+
+def atomic_bytes(path, data, mode, *, exclusive=False):
     """Replace, fsync the file AND parent; never follow a preexisting symlink."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".ota-", dir=path.parent)
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as out:
-            out.write(canonical(value) + b"\n")
+            out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(name, path)
+        if exclusive:
+            os.link(name, path)  # Publish complete bytes without replacing a concurrent writer.
+        else:
+            os.replace(name, path)
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory)
@@ -298,7 +305,7 @@ class DockerBackend:
             raise OTAError("pulled image differs from the reviewed plan")
         return info["Id"]
 
-    def preflight(self):
+    def preflight(self, *, require_backup_space=True):
         c = self.config
         effective = json.loads(self.compose("config", "--format", "json"))
         app, pg = self.service("artex"), self.service("postgres")
@@ -320,6 +327,9 @@ class DockerBackend:
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", identifier):
                 raise OTAError("OTA requires simple PostgreSQL role/database identifiers; connection strings are not allowed")
         expected = effective.get("services", {}).get("artex", {})
+        for count in (expected.get("scale", 1), (expected.get("deploy") or {}).get("replicas", 1)):
+            if type(count) is not int or count != 1:
+                raise OTAError("OTA requires exactly one configured ARTEX replica")
         hashes = self.compose("config", "--hash", "artex").decode().strip().split()
         recorded_hash = (app.get("Config", {}).get("Labels") or {}).get("com.docker.compose.config-hash")
         if len(hashes) != 2 or hashes[0] != "artex" or hashes[1] != recorded_hash:
@@ -351,7 +361,7 @@ class DockerBackend:
             raise OTAError("ARTEX has not confirmed closed admission and idle workloads")
         if admission.get("data_dir") != "/app/data":
             raise OTAError("OTA currently requires the application's actual data directory to be /app/data")
-        if shutil.disk_usage(c.state_dir).free < c.min_free_bytes:
+        if require_backup_space and shutil.disk_usage(c.state_dir).free < c.min_free_bytes:
             raise OTAError("insufficient free space in the updater backup directory")
         # The running server and mounted cluster must agree. No image pull,
         # recreation or PostgreSQL major upgrade is performed here.
@@ -438,16 +448,15 @@ class DockerBackend:
             os.chmod(dest, 0o600)
             private = self.config.state_dir / "retained"
             private.mkdir(mode=0o700, exist_ok=True)
-            permanent = private / hashlib.sha256(dest.read_bytes()).hexdigest()
-            if permanent.exists():
-                if not stat.S_ISREG(permanent.lstat().st_mode) or permanent.read_bytes() != dest.read_bytes():
-                    raise OTAError("persisted runtime file changed")
-            else:
-                with permanent.open("xb") as out:
-                    os.fchmod(out.fileno(), 0o600)
-                    out.write(dest.read_bytes())
-                    out.flush()
-                    os.fsync(out.fileno())
+            data = dest.read_bytes()
+            permanent = private / hashlib.sha256(data).hexdigest()
+            if not permanent.exists():
+                try:
+                    atomic_bytes(permanent, data, 0o600, exclusive=True)
+                except FileExistsError:
+                    pass  # Validate the winning file below, including dangling symlinks.
+            if not stat.S_ISREG(permanent.lstat().st_mode) or permanent.read_bytes() != data:
+                raise OTAError("persisted runtime file changed")
             covering = [mount for mount in app.get("Mounts", [])
                         if mount.get("Type") in ("bind", "volume")
                         and (path == mount.get("Destination") or path.startswith(mount.get("Destination", "").rstrip("/") + "/"))]
@@ -559,8 +568,13 @@ class Updater:
 
     def progress(self, **fields):
         with self.lock:
-            self.state.update(fields)
-            self.save()
+            before = self.state
+            self.state = {**before, **fields}
+            try:
+                self.save()
+            except Exception:
+                self.state = before
+                raise
 
     def status(self):
         with self.lock:
@@ -603,20 +617,53 @@ class Updater:
             job = uuid.uuid4().hex
             # The caller holds its admission barrier until this durable marker
             # and journal are acknowledged. Never launch the worker beforehand.
-            atomic_json(self.config.marker, {"job_id": job, "time": timestamp()}, 0o644)
-            self.state.update(state="queued", active=True, job_id=job, operation=operation,
-                              message="Update accepted; workload admission is closed", source_image=plan["current_image"],
-                              target_digest=plan.get("digest"), target_revision=plan.get("revision"),
-                              channel=plan.get("channel", "rollback"), target_image=None, backup=None)
-            self.save()
-            worker = threading.Thread(target=self.run_job, args=(plan, operation), daemon=False)
-            worker.start()
+            previous_state = self.state.copy()
+            try:
+                atomic_json(self.config.marker, {"job_id": job, "time": timestamp()}, 0o644)
+                self.state.update(state="queued", active=True, job_id=job, operation=operation,
+                                  message="Update accepted; workload admission is closed", source_image=plan["current_image"],
+                                  target_digest=plan.get("digest"), target_revision=plan.get("revision"),
+                                  channel=plan.get("channel", "rollback"), target_image=None, backup=None)
+                self.save()
+                worker = threading.Thread(target=self._worker, args=(job, plan, operation), daemon=False)
+                worker.start()
+            except Exception:
+                self.state = previous_state
+                try:
+                    atomic_json(self.path, previous_state)
+                    self.config.marker.unlink(missing_ok=True)
+                except Exception:
+                    self._require_recovery()
+                raise
             return self.status()
+
+    def _require_recovery(self):
+        self.state.update(active=False, state="recovery_required",
+                          message="Journal or maintenance cleanup failed; inspect deployment before recovery")
+        try:
+            self.save()
+        except OSError:
+            pass  # The durable marker also forces recovery on restart.
+
+    def _worker(self, job, plan, operation):
+        # Only this worker can release admission. No deployment operations
+        # follow a committed finish, even if marker cleanup fails.
+        with self.lock:
+            if self.state.get("job_id") != job or not self.state.get("active"):
+                return
+        try:
+            self.run_job(plan, operation)
+        except Exception:
+            with self.lock:
+                if self.state.get("job_id") == job:
+                    self._require_recovery()
 
     def finish(self, phase, message, release):
         with self.lock:
+            owned = self.state
+            self.state = owned.copy()
             self.state.update(state=phase, active=False, message=message)
-            history = self.state.setdefault("history", [])
+            history = list(self.state.get("history", []))
             history.append({"job_id": self.state.get("job_id"), "operation": self.state.get("operation"),
                             "state": phase, "message": message, "time": timestamp(),
                             **{key: self.state.get(key) for key in ("source_image", "target_image", "target_digest",
@@ -624,16 +671,30 @@ class Updater:
             self.state["history"] = history[-20:]
             # Journal first, marker last: interruption at either point keeps
             # admission closed and requires explicit host recovery.
-            self.save()
+            try:
+                self.save()
+            except Exception:
+                self.state = owned
+                raise
             if release:
-                self.config.marker.unlink(missing_ok=True)
-                fd = os.open(self.config.public_dir, os.O_RDONLY | os.O_DIRECTORY)
                 try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                    self.config.marker.unlink(missing_ok=True)
+                except OSError:
+                    self._require_recovery()
+                    return
+                # Once unlinked, never restart containers behind an open gate.
+                try:
+                    fd = os.open(self.config.public_dir, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    # A reappearing marker after a crash forces host recovery.
+                    return
 
     def run_job(self, plan, operation="apply"):
+        original = self.state.copy()
         record = None
         stopped = False
         attempted_start = False
@@ -700,6 +761,13 @@ class Updater:
                 self.backend.health(container, record["old_image"], record["postgres"]["Id"])
                 if attempted_start:
                     self.backend.persist(record["old_image"], retained)
+                with self.lock:
+                    for key in ("previous", "previous_image", "current_revision"):
+                        if key in original:
+                            self.state[key] = original[key]
+                        else:
+                            self.state.pop(key, None)
+                    self.state.update(current_image=record["old_image"], current_schema=record["old_schema"])
                 self.finish("rolled_back", message + "; previous image passed readiness", True)
             except Exception:
                 self.finish("recovery_required", message + "; previous deployment needs host recovery", False)
@@ -870,7 +938,7 @@ def recover(config, expected_image):
     override["services"]["artex"]["volumes"] = compose_literal(mounts)
     atomic_json(path, override)
     try:
-        record = backend.preflight()
+        record = backend.preflight(require_backup_space=False)
         backend.health(app["Id"], expected_image, record["postgres"]["Id"])
     except Exception:
         atomic_json(path, previous)
