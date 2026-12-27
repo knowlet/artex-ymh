@@ -65,6 +65,11 @@ jobs:
             sudo apt-get install --yes --no-install-recommends bubblewrap
           fi
           bwrap --version
+          # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor
+          # (kernel.apparmor_restrict_unprivileged_userns=1). Without this the
+          # canary cannot create its namespace and reports RTM_NEWADDR EPERM.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
       - name: Focused security regressions (require execution, report skips)
         run: |
           python3 - <<'PY'
