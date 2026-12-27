@@ -93,15 +93,21 @@ func New(apiKey string) *Client {
 // other failure is returned as-is. rate may be nil when the caller does not
 // care about the quota headers.
 func (c *Client) Call(ctx context.Context, tool string, args map[string]any, rate *RateLimit) (json.RawMessage, error) {
-	if !knownTool(tool) {
-		return nil, fmt.Errorf("hexbrain: unknown tool %q", tool)
-	}
 	if args == nil {
 		args = map[string]any{}
 	}
-	body, err := json.Marshal(args)
+	return c.CallArgs(ctx, tool, args, rate)
+}
+
+// CallArgs is Call for a typed argument struct (the shapes in tools.go). A nil
+// args sends an empty object.
+func (c *Client) CallArgs(ctx context.Context, tool string, args any, rate *RateLimit) (json.RawMessage, error) {
+	if !knownTool(tool) {
+		return nil, fmt.Errorf("hexbrain: unknown tool %q", tool)
+	}
+	body, err := encodeArgs(args)
 	if err != nil {
-		return nil, fmt.Errorf("hexbrain: encode arguments: %w", err)
+		return nil, err
 	}
 	base := strings.TrimRight(c.baseURL(), "/")
 	endpoint := base + "/api/v1/" + url.PathEscape(tool)
@@ -182,4 +188,30 @@ func knownTool(tool string) bool {
 		}
 	}
 	return false
+}
+
+// encodeArgs encodes a tool argument struct, turning a nil value into the empty
+// object the API expects.
+func encodeArgs(args any) ([]byte, error) {
+	if args == nil {
+		return []byte("{}"), nil
+	}
+	switch v := args.(type) {
+	case map[string]any:
+		if v == nil {
+			return []byte("{}"), nil
+		}
+	case *map[string]any:
+		if v == nil {
+			return []byte("{}"), nil
+		}
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return nil, fmt.Errorf("hexbrain: encode arguments: %w", err)
+	}
+	if string(b) == "null" {
+		return []byte("{}"), nil
+	}
+	return b, nil
 }
