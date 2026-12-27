@@ -57,6 +57,19 @@ jobs:
           command -v curl
           command -v python3
           psql "$ARTEX_AUTH_TEST_DSN" -v ON_ERROR_STOP=1 -c 'SELECT 1'
+      - name: Install bubblewrap for the namespace sandbox canary
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends bubblewrap
+          fi
+          bwrap --version
+          # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor
+          # (kernel.apparmor_restrict_unprivileged_userns=1). Without this the
+          # canary cannot create its namespace and reports RTM_NEWADDR EPERM.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
       - name: Focused security regressions (require execution, report skips)
         run: |
           python3 - <<'PY'
