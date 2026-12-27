@@ -1,0 +1,39 @@
+name: bwrap-diag
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/bwrap-diag.yml
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          bwrap --version
+      - name: Probe
+        run: |
+          set +e
+          echo "-- uname"; uname -a
+          echo "-- userns sysctls"
+          sysctl kernel.unprivileged_userns_clone 2>&1
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1
+          echo "-- caps"; grep -i ^Cap /proc/self/status
+          echo "-- userns unshare test"
+          unshare --user --map-root-user true; echo "unshare rc=$?"
+          echo "-- bwrap minimal"
+          bwrap --ro-bind / / --unshare-user true; echo "bwrap(no net) rc=$?"
+          echo "-- bwrap net"
+          bwrap --ro-bind / / --unshare-net true; echo "bwrap(net) rc=$?"
+          echo "-- bwrap all"
+          bwrap --unshare-all --ro-bind / / true; echo "bwrap(all) rc=$?"
+          echo "-- bwrap all no net"
+          bwrap --unshare-all --unshare-net --ro-bind / / true 2>&1 | head -3
+          echo "-- id"; id
