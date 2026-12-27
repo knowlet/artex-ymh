@@ -57,6 +57,14 @@ jobs:
           command -v curl
           command -v python3
           psql "$ARTEX_AUTH_TEST_DSN" -v ON_ERROR_STOP=1 -c 'SELECT 1'
+      - name: Install bubblewrap for the namespace sandbox canary
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends bubblewrap
+          fi
+          bwrap --version
       - name: Focused security regressions (require execution, report skips)
         run: |
           python3 - <<'PY'
