@@ -47,6 +47,26 @@ func TestSearchRelevanceAndChinese(t *testing.T) {
 	}
 }
 
+func TestNamedSkillOutranksLongBodyMentions(t *testing.T) {
+	// A large playbook that mentions a term many times must not push the skill
+	// that is named after it out of the results: that one is the dedicated
+	// procedure for the term.
+	reg := skill.NewRegistry(
+		skill.Skill{Name: "idor-testing", Description: "object level access checks",
+			Instructions: "# IDOR\nCheck object ids against other accounts."},
+		skill.Skill{Name: "device-playbook", Description: "device walkthrough",
+			Instructions: "# Steps\n" + strings.Repeat("check IDOR and BOLA on each screen. ", 40)},
+	)
+	idx := New(reg)
+	result, err := idx.Search(t.Context(), "IDOR BOLA", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Hits) == 0 || result.Hits[0].Skill != "idor-testing" {
+		t.Fatalf("named skill lost: %+v", result.Hits)
+	}
+}
+
 func TestSearchBoundsCancellationAndSnapshot(t *testing.T) {
 	reg := fixture()
 	idx := New(reg)
