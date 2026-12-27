@@ -219,8 +219,12 @@ func (idx *Index) Search(ctx context.Context, query, category string, limit int)
 			if strings.Contains(p.text, term) {
 				score += 100 + min(strings.Count(p.text, term), 5)
 			}
+			// A skill named after the term is the dedicated procedure for it, so a
+			// name match has to beat a body passage that merely mentions the word
+			// (the bundled library has large skills that mention IDOR/BOLA many
+			// times and used to push the dedicated skill out of the results).
 			if strings.Contains(p.name, term) {
-				score += 40
+				score += 120
 			}
 			if strings.Contains(p.description, term) {
 				score += 20
